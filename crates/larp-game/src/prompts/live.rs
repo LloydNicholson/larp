@@ -16,17 +16,16 @@
 //!
 //! ```text
 //! static var larpOwn = <style drawn>, larpShown = <style drawn>, larpWant;
-//! static var larpPictures, larpTimer, larpMarker, larpPending, larpPlain;
+//! static var larpPictures, larpMarker, larpPending, larpPlain;
 //! static function larpRegister(p) {          // each picture's constructor
 //!     if (!larpPictures) { larpPictures = new Dictionary(true);
-//!         larpTimer = new Timer(500); larpTimer.addEventListener(TimerEvent.TIMER, larpTick);
 //!         larpMarker = new Loader();
 //!         larpMarker.contentLoaderInfo.addEventListener(Event.COMPLETE, larpMarked);
-//!         larpTimer.start(); }
+//!         setInterval(larpTick, 500); }
 //!     larpPictures[p] = null;
 //!     if (larpShown != larpOwn) larpDress(p);
 //! }
-//! static function larpTick(e) { larpMarker.load(new URLRequest(MARKER_NAME)); }
+//! static function larpTick() { larpMarker.load(new URLRequest(MARKER_NAME)); }
 //! static function larpMarked(e) {
 //!     var s = int(larpMarker.contentLoaderInfo.bytesTotal - MARKER_BYTES);
 //!     if (s < 0 || s > 2 || s == larpShown) return;
@@ -57,11 +56,11 @@
 //! }
 //! ```
 //!
-//! The events are named by their classes' constants, as the title's own
-//! scripts name them: the title's UI runtime builds a timer's event from a
-//! class it remembers only once a script has named that class, and a timer
-//! whose listener was added by the bare name `"timer"` crashed the title on
-//! its first tick.
+//! The clock is `setInterval`, not a `Timer`: the title's UI runtime builds
+//! a `Timer`'s event from a class pointer it never fills in, and the first
+//! tick crashed the title, even with `TimerEvent` named. A function given
+//! to `setInterval` is called with no event built. The loads' events are
+//! named by their class's constant, as the title's own scripts name them.
 //!
 //! The pictures are kept by weak keys, so a screen's picture that goes is
 //! not held. Each screen that loads the icon movie runs its own copy.
@@ -187,7 +186,6 @@ struct Names {
     shown: u32,
     want: u32,
     pictures: u32,
-    timer: u32,
     marker: u32,
     pending: u32,
     plain: u32,
@@ -198,14 +196,13 @@ struct Names {
     dress: u32,
     undress: u32,
     dictionary: u32,
-    timer_class: u32,
+    set_interval: u32,
     loader: u32,
     url_request: u32,
     class_name_of: u32,
     content: u32,
     add_listener: u32,
     load: u32,
-    start: u32,
     bytes_total: u32,
     domain: u32,
     definition: u32,
@@ -216,9 +213,7 @@ struct Names {
     remove_child: u32,
     replace: u32,
     target: u32,
-    timer_event: u32,
     event: u32,
-    timer_type: u32,
     complete_type: u32,
     late: u32,
 }
@@ -231,7 +226,6 @@ impl Names {
             shown: public("larpShown"),
             want: public("larpWant"),
             pictures: public("larpPictures"),
-            timer: public("larpTimer"),
             marker: public("larpMarker"),
             pending: public("larpPending"),
             plain: public("larpPlain"),
@@ -244,7 +238,6 @@ impl Names {
             content: public("contentLoaderInfo"),
             add_listener: public("addEventListener"),
             load: public("load"),
-            start: public("start"),
             bytes_total: public("bytesTotal"),
             domain: public("applicationDomain"),
             definition: public("getDefinition"),
@@ -255,14 +248,12 @@ impl Names {
             remove_child: public("removeChild"),
             replace: public("replace"),
             target: public("target"),
-            timer_type: public("TIMER"),
             complete_type: public("COMPLETE"),
             dictionary: abc.qname("flash.utils", "Dictionary"),
-            timer_class: abc.qname("flash.utils", "Timer"),
+            set_interval: abc.qname("flash.utils", "setInterval"),
             class_name_of: abc.qname("flash.utils", "getQualifiedClassName"),
             loader: abc.qname("flash.display", "Loader"),
             url_request: abc.qname("flash.net", "URLRequest"),
-            timer_event: abc.qname("flash.events", "TimerEvent"),
             event: abc.qname("flash.events", "Event"),
             late: abc.late_public(),
         }
@@ -347,15 +338,6 @@ fn methods(abc: &mut Abc, n: &Names) -> Option<Vec<(u32, usize, Vec<u8>)>> {
     construct_into(&mut asm, n.pictures, n.dictionary, 1, |a| {
         a.op(op::PUSHTRUE);
     });
-    construct_into(&mut asm, n.timer, n.timer_class, 1, |a| {
-        a.op1(op::PUSHSHORT, POLL_MS);
-    });
-    asm.op1(op::GETLEX, n.timer)
-        .op1(op::GETLEX, n.timer_event)
-        .op1(op::GETPROPERTY, n.timer_type)
-        .get_local(0)
-        .op1(op::GETPROPERTY, n.tick)
-        .op2(op::CALLPROPVOID, n.add_listener, 2);
     construct_into(&mut asm, n.marker, n.loader, 0, |_| {});
     asm.op1(op::GETLEX, n.marker)
         .op1(op::GETPROPERTY, n.content)
@@ -364,8 +346,11 @@ fn methods(abc: &mut Abc, n: &Names) -> Option<Vec<(u32, usize, Vec<u8>)>> {
         .get_local(0)
         .op1(op::GETPROPERTY, n.marked)
         .op2(op::CALLPROPVOID, n.add_listener, 2)
-        .op1(op::GETLEX, n.timer)
-        .op2(op::CALLPROPVOID, n.start, 0)
+        .op1(op::FINDPROPSTRICT, n.set_interval)
+        .get_local(0)
+        .op1(op::GETPROPERTY, n.tick)
+        .op1(op::PUSHSHORT, POLL_MS)
+        .op2(op::CALLPROPVOID, n.set_interval, 2)
         .place(have, false)
         .op1(op::GETLEX, n.pictures)
         .get_local(1)
@@ -381,7 +366,7 @@ fn methods(abc: &mut Abc, n: &Names) -> Option<Vec<(u32, usize, Vec<u8>)>> {
         .op(op::RETURNVOID);
     found.push((n.register, 1, asm.finish()?));
 
-    // larpTick(e)
+    // larpTick(): called by setInterval with no arguments.
     let mut asm = Asm::new();
     asm.get_local(0)
         .op(op::PUSHSCOPE)
@@ -391,7 +376,7 @@ fn methods(abc: &mut Abc, n: &Names) -> Option<Vec<(u32, usize, Vec<u8>)>> {
         .op2(op::CONSTRUCTPROP, n.url_request, 1)
         .op2(op::CALLPROPVOID, n.load, 1)
         .op(op::RETURNVOID);
-    found.push((n.tick, 1, asm.finish()?));
+    found.push((n.tick, 0, asm.finish()?));
 
     // larpMarked(e): the style in register 2.
     let mut asm = Asm::new();
@@ -589,7 +574,6 @@ pub(crate) fn following(movie: &[u8], style: u8) -> Option<Vec<u8>> {
         (n.shown, Some((style_value, INT_VALUE))),
         (n.want, None),
         (n.pictures, None),
-        (n.timer, None),
         (n.marker, None),
         (n.pending, None),
         (n.plain, None),
@@ -771,23 +755,49 @@ mod tests {
         assert_eq!(before.classes(), after.classes());
     }
 
-    /// The title's UI runtime builds a timer's event from a class it
-    /// remembers only once a script has named the event class; a timer
-    /// whose listener is added by the bare event name crashes the title on
-    /// its first tick (Series 1.0.2.1, a null read at `+0xd04945` under
-    /// `+0x4d2f4fd`). So the added code names its events' classes.
+    /// The title's UI runtime builds a `Timer`'s event from a class pointer
+    /// it never filled in, even once a script has named `TimerEvent`: the
+    /// first tick crashed the title (Series 1.0.2.1, a null read at
+    /// `+0xd04945` under `+0x4d2f4fd`). A function given to `setInterval`
+    /// is called by the same clock with no event built (`+0x45f42d2`), so
+    /// the added code asks for the style that way, with a tick that takes
+    /// no arguments.
     #[test]
-    fn the_following_movie_names_the_classes_of_the_events_it_listens_for() {
+    fn the_following_movie_polls_with_set_interval_and_no_timer() {
         let followed = following(&scripted_icon_movie(), 1).unwrap();
 
         let abc = abc_of(&followed);
-        let names: Vec<(&str, &str)> =
-            (0..abc.multinames.len()).filter_map(|i| abc.qname_text(i as u32)).collect();
-        assert!(names.contains(&("flash.events", "TimerEvent")));
+        let names: Vec<(&str, &str)> = (0..abc.multinames.len())
+            .filter_map(|i| abc.qname_text(i as u32))
+            .collect();
+        assert!(names.contains(&("flash.utils", "setInterval")));
+        assert!(!names.contains(&("flash.utils", "Timer")));
+        assert!(!names.contains(&("flash.events", "TimerEvent")));
         assert!(names.contains(&("flash.events", "Event")));
-        assert!(names.contains(&("", "TIMER")));
         assert!(names.contains(&("", "COMPLETE")));
-        assert!(!abc.strings.iter().any(|s| s == b"timer" || s == b"complete"));
+        assert!(
+            !abc.strings
+                .iter()
+                .any(|s| s == b"timer" || s == b"complete")
+        );
+        let main = abc
+            .instances
+            .iter()
+            .position(|i| abc.qname_text(i.name) == Some((PACKAGE, "Main")))
+            .unwrap();
+        let tick = abc.classes[main]
+            .traits
+            .iter()
+            .find_map(|t| match t.kind {
+                TraitKind::Method { method, .. }
+                    if abc.qname_text(t.name) == Some(("", "larpTick")) =>
+                {
+                    Some(method)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(abc.methods[tick as usize].params.is_empty());
     }
 
     #[test]
