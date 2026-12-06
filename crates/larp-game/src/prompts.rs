@@ -7,9 +7,10 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts follow a device change ([`hook::set_style`])
-//! from the icon movie's next load (a screen or menu opened after it); they
-//! do not follow rebinding, and the title's animated prompts keep their own
+//! of it is kept here. Prompts follow a device change ([`hook::set_style`]):
+//! a screen opened after it loads the icon movie in the new style, and one
+//! already showing prompts swaps their pictures ([`live`]). They do not
+//! follow rebinding, and the title's animated prompts keep their own
 //! pictures.
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,8 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows hook serves the movies"))]
+mod live;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -679,6 +682,100 @@ pub(crate) mod fixtures {
 
     pub(crate) fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
         parts(icons).movie()
+    }
+
+    use larp_formats::abc::{Abc, Body, Instance, Script, Trait, TraitKind, op};
+    use larp_formats::gfx::{self, Movie};
+
+    pub(crate) const PACKAGE: &str = "platform_test.input_icons";
+
+    pub(crate) fn body(code: Vec<u8>) -> Body {
+        Body {
+            method: 0,
+            max_stack: 1,
+            local_count: 1,
+            init_scope_depth: 3,
+            max_scope_depth: 4,
+            code,
+            exceptions: Vec::new(),
+            traits: Vec::new(),
+        }
+    }
+
+    /// A script like the icon movie's: a document class `Main` and a class
+    /// for each of `pictures`, each with the stock constructor.
+    pub(crate) fn script(pictures: &[String]) -> Abc {
+        let mut abc = Abc::parse(&[16, 0, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let sprite = abc.qname("flash.display", "Sprite");
+        let add_class = |abc: &mut Abc, local: &str| {
+            let name = abc.qname(PACKAGE, local);
+            let init = abc.add_method(0, body(super::live::STOCK_CONSTRUCTOR.to_vec()));
+            let cinit = abc.add_method(0, body(vec![op::GETLOCAL0, op::PUSHSCOPE, op::RETURNVOID]));
+            abc.instances.push(Instance {
+                name,
+                super_name: sprite,
+                flags: 0,
+                protected_ns: 0,
+                interfaces: Vec::new(),
+                init,
+                traits: Vec::new(),
+            });
+            abc.classes.push(larp_formats::abc::Class {
+                init: cinit,
+                traits: Vec::new(),
+            });
+            name
+        };
+        let mut traits = Vec::new();
+        for local in std::iter::once("Main".to_owned()).chain(pictures.iter().cloned()) {
+            let name = add_class(&mut abc, &local);
+            traits.push(Trait {
+                name,
+                attributes: 0,
+                kind: TraitKind::Class {
+                    slot: 0,
+                    class: u32::try_from(abc.classes.len() - 1).unwrap(),
+                },
+                metadata: Vec::new(),
+            });
+        }
+        let init = abc.add_method(0, body(vec![op::RETURNVOID]));
+        abc.scripts.push(Script { init, traits });
+        abc
+    }
+
+    /// The fixture icon movie with a script, its classes named in
+    /// [`PACKAGE`] and the document class at id 0.
+    pub(crate) fn scripted_icon_movie() -> Vec<u8> {
+        let plain = icon_movie(&known_icons());
+        let movie = Movie::parse(&plain).unwrap();
+        let mut table: Vec<(u16, Vec<u8>)> = movie
+            .classes()
+            .unwrap()
+            .into_iter()
+            .map(|(id, name)| {
+                let local = format!("Main_Button_{}", std::str::from_utf8(name).unwrap().trim_start_matches("icon_"));
+                (id, format!("{PACKAGE}.{local}").into_bytes())
+            })
+            .collect();
+        let locals: Vec<String> = table
+            .iter()
+            .map(|(_, name)| std::str::from_utf8(name).unwrap().rsplit_once('.').unwrap().1.to_owned())
+            .collect();
+        table.push((0, format!("{PACKAGE}.Main").into_bytes()));
+        let abc = script(&locals);
+        let mut script_body = vec![1, 0, 0, 0];
+        script_body.extend(b"frame1\0");
+        script_body.extend(abc.write());
+        let mut with_script = movie
+            .with_tags(|code, _| (code == gfx::SYMBOL_CLASS).then(|| gfx::class_table(&table).unwrap()))
+            .unwrap();
+        // The script goes in before the end tag.
+        let end = with_script.len() - 6;
+        with_script.splice(end..end, tag(gfx::DO_ABC, &script_body));
+        let len = u32::try_from(with_script.len()).unwrap().to_le_bytes();
+        with_script[4..8].copy_from_slice(&len);
+        with_script
     }
 }
 

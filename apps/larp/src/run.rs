@@ -143,6 +143,8 @@ pub fn run(
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
     //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
     //     no controller at all                   -> keyboard key caps
+    //   and the prompts change on screens already showing them
+    //   (`LARP_PROMPTS_LIVE=0`: only on screens opened after the change)
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -180,7 +182,15 @@ pub fn run(
                 Some(larp_game::prompts::Style::KeyCaps) => "Keyboard key caps",
                 None => "Xbox (the title's own)",
             };
-            let follows = if follow { ", following pads as they connect and go" } else { "" };
+            // `LARP_PROMPTS_LIVE=0`: a change reaches only screens opened
+            // after it, not ones already showing prompts.
+            let live = follow && std::env::var("LARP_PROMPTS_LIVE").map_or(true, |v| v.trim() != "0");
+            larp_game::prompts::hook::follow_live(live);
+            let follows = match (follow, live) {
+                (true, true) => ", following pads as they connect and go, on screens already open too",
+                (true, false) => ", following pads as they connect and go (on screens opened after)",
+                (false, _) => "",
+            };
             match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                 Ok(()) => {
                     println!("prompts        {label}: hook placed{follows}");

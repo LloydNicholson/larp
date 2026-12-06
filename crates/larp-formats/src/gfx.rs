@@ -20,7 +20,9 @@ const REMOVE_OBJECT_2: u16 = 28;
 const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
-const SYMBOL_CLASS: u16 = 76;
+pub const SYMBOL_CLASS: u16 = 76;
+/// A script: flags, a name, then an ActionScript 3 file ([`crate::abc`]).
+pub const DO_ABC: u16 = 82;
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -368,6 +370,33 @@ impl<'a> Movie<'a> {
         Some(found)
     }
 
+    /// A copy of the movie in which `change` gives some tags new bodies: it is
+    /// asked with each top-level tag's code and body, and answers `Some` with
+    /// the new body. `None` when a tag is cut short or a body is too long.
+    #[must_use]
+    pub fn with_tags(&self, mut change: impl FnMut(u16, &'a [u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.bytes.len());
+        out.extend(self.bytes.get(..self.first)?);
+        for tag in &self.tags {
+            match change(tag.code, self.bytes.get(tag.body.clone())?) {
+                Some(body) => {
+                    out.extend(((tag.code << 6) | LONG_TAG).to_le_bytes());
+                    out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+                    out.extend(&body);
+                }
+                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+
+    /// The bodies of the movie's top-level tags of `code`.
+    pub fn tag_bodies(&self, code: u16) -> impl Iterator<Item = &'a [u8]> {
+        self.bodies(code)
+    }
+
     /// A copy of the movie in which each body replaces the shape it names,
     /// and every other tag is as it was. `None` when two bodies name one
     /// shape, or a body names no `DefineShape3` or more than one.
@@ -399,6 +428,51 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+}
+
+/// Where the file of a `DoABC` body starts: after four bytes of flags and
+/// a name ending in a NUL.
+#[must_use]
+pub fn abc_start(body: &[u8]) -> Option<usize> {
+    let name = body.get(4..)?;
+    Some(4 + name.iter().position(|&byte| byte == 0)? + 1)
+}
+
+/// A class table (`SymbolClass`) body: a count, then each character id and
+/// its name with a NUL. `None` for more than 65535 entries.
+#[must_use]
+pub fn class_table(classes: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut body = u16::try_from(classes.len()).ok()?.to_le_bytes().to_vec();
+    for (id, name) in classes {
+        body.extend(id.to_le_bytes());
+        body.extend(name);
+        body.push(0);
+    }
+    Some(body)
+}
+
+/// The length of a [`padded_movie`] without padding.
+pub const PADDED_MOVIE_BYTES: usize = 20;
+
+/// A movie of one empty frame, [`PADDED_MOVIE_BYTES`] plus `padding` bytes
+/// long (the padding in a `Metadata` tag): a loader reads that length as
+/// the movie's `bytesTotal`. `padding` is at most 61.
+#[must_use]
+pub fn padded_movie(version: u8, padding: u8) -> Vec<u8> {
+    /// A `Metadata` tag: text and its NUL.
+    const METADATA: u16 = 77;
+    let padding = padding.min(61);
+    let mut bytes = vec![b'G', b'F', b'X', version, 0, 0, 0, 0];
+    // A frame rectangle of 0-bit fields, 24 frames a second, one frame.
+    bytes.extend([0, 0, 24, 1, 0]);
+    bytes.extend(((METADATA << 6) | u16::from(padding + 1)).to_le_bytes());
+    bytes.extend(std::iter::repeat_n(b' ', usize::from(padding)));
+    bytes.push(0);
+    bytes.extend((SHOW_FRAME << 6).to_le_bytes());
+    bytes.extend((END << 6).to_le_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(0).to_le_bytes();
+    bytes[4..8].copy_from_slice(&len);
+    bytes
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -1031,5 +1105,37 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }
+
+    #[test]
+    fn a_padded_movie_is_a_movie_of_its_padded_length() {
+        for padding in [0, 1, 2, 40] {
+            let bytes = super::padded_movie(0x0b, padding);
+            assert_eq!(bytes.len(), super::PADDED_MOVIE_BYTES + usize::from(padding));
+            let movie = Movie::parse(&bytes).unwrap();
+            assert_eq!(movie.timeline(), Some(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn with_tags_gives_the_changed_tags_new_bodies_and_keeps_the_rest() {
+        let bytes = movie(&[tag(SHOW_FRAME, &[]), tag(SYMBOL_CLASS, &[0, 0]), tag(END, &[])]);
+        let parsed = Movie::parse(&bytes).unwrap();
+
+        let same = parsed.with_tags(|_, _| None).unwrap();
+        let changed = parsed
+            .with_tags(|code, _| (code == SYMBOL_CLASS).then(|| super::class_table(&[(7, b"seven".to_vec())]).unwrap()))
+            .unwrap();
+
+        assert_eq!(same, bytes);
+        let changed = Movie::parse(&changed).unwrap();
+        assert_eq!(changed.classes(), Some(vec![(7, &b"seven"[..])]));
+        assert_eq!(changed.tag_bodies(SHOW_FRAME).count(), 1);
+    }
+
+    #[test]
+    fn a_script_tag_s_file_starts_after_its_flags_and_name() {
+        assert_eq!(super::abc_start(b"\x01\0\0\0frame1\0ABC"), Some(11));
+        assert_eq!(super::abc_start(b"\x01\0\0\0no end"), None);
     }
 }

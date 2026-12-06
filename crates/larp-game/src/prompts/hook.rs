@@ -6,6 +6,9 @@
 //! when that movie is the icon movie, a redrawn copy is kept. A movie that
 //! later loads the icon movie by name is answered with the copy's address;
 //! one that asks while the copy is still being drawn gets the original.
+//! While the prompts follow the pads ([`follow_live`]), the copy carries the
+//! code that swaps pictures on screens already showing them, and loads of
+//! that code's marker and plain movie by name ([`live`]) are answered too.
 //! Nothing else about a request changes.
 
 use std::cell::OnceCell;
@@ -17,7 +20,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{HookOffsets, Refusal, Style, font::Fonts, live};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -89,8 +92,8 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// [`TITLES_OWN`] (the title's Xbox pictures), [`KEY_CAPS`] or
 /// [`PLAYSTATION`]. Key caps until the hook is placed. It may change while
 /// the title runs (a pad connected or gone): each load of the icon movie
-/// after the change gets the new pictures, and a screen already showing
-/// prompts keeps the ones it loaded until it loads them again.
+/// after the change gets the new pictures, and with [`LIVE`] a screen
+/// already showing prompts learns of it from the marker and swaps them.
 static STYLE: AtomicU8 = AtomicU8::new(KEY_CAPS);
 const TITLES_OWN: u8 = 0;
 const KEY_CAPS: u8 = 1;
@@ -143,8 +146,16 @@ pub fn set_style(style: Option<Style>) -> bool {
             }
             originals
         };
-        for original in originals {
+        for &original in &originals {
             redrawn(original, style);
+        }
+    }
+    if LIVE.load(Ordering::Relaxed) {
+        let originals: Vec<&'static [u8]> = kept().stored.iter().map(|stored| stored.original).collect();
+        for original in originals {
+            let code = effective_code(original);
+            live_copies(original, code);
+            marker(original, code);
         }
     }
     true
@@ -210,6 +221,19 @@ struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<(Box<[u8]>, Style)>,
     stored: Vec<Stored>,
+    live: Vec<Live>,
+    markers: [Option<&'static [u8]>; 3],
+}
+
+/// An icon movie's copies for prompts that change on screens already
+/// showing them ([`live`]), in one style: the movie a screen loads, and the
+/// plain one it loads beside it. `None` where the movie is not laid out as
+/// the title's.
+struct Live {
+    original: &'static [u8],
+    code: u8,
+    following: Option<&'static [u8]>,
+    plain: Option<&'static [u8]>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
@@ -218,7 +242,100 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
     stored: Vec::new(),
+    live: Vec::new(),
+    markers: [None; 3],
 });
+
+/// Whether the icon movie is answered with the copy that follows a style
+/// change on screens already showing prompts ([`live`]); set while the
+/// prompts follow the pads ([`follow_live`]).
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Has screens already showing prompts change them when the style changes
+/// (`true`), or only screens opened after it. Set before the hook is placed.
+pub fn follow_live(on: bool) {
+    LIVE.store(on, Ordering::Relaxed);
+}
+
+/// What was first answered for the live prompts, by bit: the following
+/// movie, a marker and the plain movie, each in each style.
+static LIVE_LOGGED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+fn log_live_once(what: &'static str, code: u8) {
+    let bit = 1u16 << (u16::from(code) + 3 * match what {
+        "following" => 0,
+        "marker" => 1,
+        _ => 2,
+    });
+    if LIVE_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let prompts = style_name(style_of(code));
+        match what {
+            "following" => tracing::info!(prompts, "prompts: a screen loads the icon movie that follows the pads"),
+            "marker" => tracing::info!(prompts, "prompts: a screen asks which pictures to show"),
+            _ => tracing::info!(prompts, "prompts: a screen loads pictures to show in place of its own"),
+        }
+    }
+}
+
+fn style_of(code: u8) -> Option<Style> {
+    match code {
+        TITLES_OWN => None,
+        PLAYSTATION => Some(Style::PlayStation),
+        _ => Some(Style::KeyCaps),
+    }
+}
+
+/// `original` as it is drawn in the style numbered `code`: itself for the
+/// title's own, else its redrawn copy; `None` when it cannot be drawn so.
+fn drawn_in(original: &'static [u8], code: u8) -> Option<&'static [u8]> {
+    match style_of(code) {
+        None => Some(original),
+        Some(style) => redrawn(original, style).map(|(_, redrawn)| redrawn),
+    }
+}
+
+/// The style the live prompts show now for `original`: the one loads are
+/// answered in, or the title's own when `original` cannot be drawn in it.
+fn effective_code(original: &'static [u8]) -> u8 {
+    let code = STYLE.load(Ordering::Relaxed);
+    if code != TITLES_OWN && drawn_in(original, code).is_none() { TITLES_OWN } else { code }
+}
+
+/// `original`'s live copies in the style numbered `code`: the following
+/// movie and the plain one. Made once, outside the lock.
+fn live_copies(original: &'static [u8], code: u8) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
+    let found = |kept: &Kept| {
+        kept.live
+            .iter()
+            .find(|l| l.code == code && std::ptr::eq(l.original, original))
+            .map(|l| (l.following, l.plain))
+    };
+    if let Some(copies) = found(&kept()) {
+        return copies;
+    }
+    let drawn = drawn_in(original, code);
+    let leak = |bytes: Vec<u8>| -> &'static [u8] { Box::leak(bytes.into_boxed_slice()) };
+    let following = drawn.and_then(|drawn| live::following(drawn, code)).map(leak);
+    let plain = drawn.and_then(live::plain).map(leak);
+    let mut kept = kept();
+    if let Some(copies) = found(&kept) {
+        return copies;
+    }
+    kept.live.push(Live { original, code, following, plain });
+    (following, plain)
+}
+
+/// The marker for the style numbered `code`, in `original`'s version.
+fn marker(original: &[u8], code: u8) -> Option<&'static [u8]> {
+    let slot = usize::from(code);
+    let mut kept = kept();
+    if let Some(found) = kept.markers.get(slot)?.as_ref() {
+        return Some(found);
+    }
+    let made: &'static [u8] = Box::leak(live::marker(live::version(original)?, code).into_boxed_slice());
+    *kept.markers.get_mut(slot)? = Some(made);
+    Some(made)
+}
 
 fn kept() -> MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
@@ -478,7 +595,14 @@ unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
     let copy = unsafe { copy_of(memory) };
     let style = current_style().unwrap_or(Style::KeyCaps);
-    let found = copy.as_deref().and_then(|copy| redrawn(copy, style));
+    let found = copy.as_deref().and_then(|copy| {
+        redrawn(copy, style).or_else(|| (style != Style::KeyCaps).then(|| redrawn(copy, Style::KeyCaps)).flatten())
+    });
+    if LIVE.load(Ordering::Relaxed)
+        && let Some((original, _)) = found
+    {
+        live_copies(original, effective_code(original));
+    }
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some((original, _)) = found else {
@@ -509,9 +633,70 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
     redrawn(original, style).map(|(_, redrawn)| redrawn)
 }
 
+/// Loads of the icon movie logged so far ([`MOST_LOADS_LOGGED`] at most).
+static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MOST_LOADS_LOGGED: usize = 300;
+
+/// Logs a movie loading the icon movie, in whatever style, so a run shows
+/// which loads come after a style change (the title's own pictures are
+/// answered with nothing of ours, and would leave no trace).
+fn note_load(memory: &InMemory) {
+    let icon = kept().stored.iter().any(|stored| {
+        stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
+    });
+    if !icon {
+        return;
+    }
+    let load = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    if load <= MOST_LOADS_LOGGED {
+        tracing::info!(load, prompts = style_name(current_style()), "prompts: a movie loads the icon movie");
+    }
+}
+
+/// The copy that follows the pads of the movie the store keeps at
+/// `memory`, in the style the live prompts show now; `None` while they are
+/// off, or when it cannot be made.
+fn live_served(memory: &InMemory) -> Option<&'static [u8]> {
+    if !LIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let original = kept()
+        .stored
+        .iter()
+        .find(|stored| stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len)
+        .map(|stored| stored.original)?;
+    let code = effective_code(original);
+    let following = live_copies(original, code).0?;
+    log_live_once("following", code);
+    Some(following)
+}
+
+/// Answers a load of the marker or the plain movie by name ([`live`]) with
+/// ours; `false` when `name` is neither.
+fn serve_named(title: &Title, out: *mut UiString, name: &str) -> bool {
+    let (is_marker, is_plain) = (name.ends_with(live::MARKER_NAME), name.ends_with(live::PLAIN_NAME));
+    if !is_marker && !is_plain {
+        return false;
+    }
+    let Some(original) = kept().stored.last().map(|stored| stored.original) else {
+        return true;
+    };
+    let code = effective_code(original);
+    let movie = if is_marker { marker(original, code) } else { live_copies(original, code).1 };
+    let Some(text) = movie.and_then(|movie| address_text(movie, name)) else {
+        return true;
+    };
+    // SAFETY: the title's own string assignment on the answer string, the
+    // way the title's function has just assigned it; the text is copied.
+    unsafe { (title.assign_string)(out, text.as_ptr()) };
+    log_live_once(if is_marker { "marker" } else { "plain" }, code);
+    true
+}
+
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    note_load(memory);
+    let Some(movie) = live_served(memory).or_else(|| served(memory)) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
@@ -643,6 +828,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     if DUMP_ONLY.load(Ordering::Relaxed) {
         return;
     }
+    if request == Request::LoadedByAMovie
+        && LIVE.load(Ordering::Relaxed)
+        // SAFETY: the name in the caller's record, owned by the caller.
+        && let Some(name) = unsafe { UiText::read(name) }
+        && serve_named(title, out, name.as_str())
+    {
+        return;
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };
@@ -658,10 +851,12 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
-    use super::super::fixtures::{icon_movie, known_icons};
+    use larp_formats::gfx;
+
+    use super::super::fixtures::{icon_movie, known_icons, scripted_icon_movie};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, Style, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address, set_style,
+        UiString, UiText, address_text, live, movie_address, set_style,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -886,5 +1081,43 @@ mod tests {
         assert!(set_style(Some(Style::KeyCaps)));
         assert_eq!(ask(3, &name, &two), served);
         assert!(!set_style(Some(Style::KeyCaps)));
+
+        // Live prompts: an icon movie laid out as the title's is answered
+        // with the copy that follows the pads, and the marker and the plain
+        // movie by their names with ours.
+        super::follow_live(true);
+        let scripted = scripted_icon_movie();
+        let three = in_memory(&scripted, "tag-three");
+        assert_eq!(ask(0, &name, &three), [""; 0]);
+        let following = ask(3, &name, &three);
+        assert_eq!(following.len(), 1);
+        let following = InMemory::parse(&following[0]).unwrap();
+        // SAFETY: the hook's copies are kept for the rest of the run.
+        let following = unsafe { std::slice::from_raw_parts(following.address as *const u8, following.len) };
+        assert!(following.windows(live::MARKER_NAME.len()).any(|w| w == live::MARKER_NAME.as_bytes()));
+
+        let nowhere = block(b"disk:/nothing");
+        let marker_name = block(live::MARKER_NAME.as_bytes());
+        let plain_name = block(live::PLAIN_NAME.as_bytes());
+        let style_now = |expected: usize| {
+            let marked = ask(3, &marker_name, &nowhere);
+            assert_eq!(marked.len(), 1);
+            assert_eq!(InMemory::parse(&marked[0]).unwrap().len, gfx::PADDED_MOVIE_BYTES + expected);
+        };
+        style_now(1);
+        let plain = ask(3, &plain_name, &nowhere);
+        assert_eq!(plain.len(), 1);
+        let plain = InMemory::parse(&plain[0]).unwrap();
+        // SAFETY: as above.
+        let plain = unsafe { std::slice::from_raw_parts(plain.address as *const u8, plain.len) };
+        let classes = gfx::Movie::parse(plain).unwrap().classes().unwrap();
+        assert!(classes.iter().all(|(_, name)| name.starts_with(b"larp_plain.")));
+        // The pad connected: the marker says the title's own.
+        assert!(set_style(None));
+        style_now(0);
+        // Other names are left to the title.
+        assert_eq!(ask(3, &block(b"another.gfx"), &nowhere), [""; 0]);
+        super::follow_live(false);
+        assert_eq!(ask(3, &marker_name, &nowhere), [""; 0]);
     }
 }
