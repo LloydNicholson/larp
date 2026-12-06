@@ -21,7 +21,11 @@
 //! `SavingAvailable` (as long a name), so the item shows whenever the game can
 //! be saved, as Save does. Those 15 bytes in memory are all that changes.
 //!
-//! `LARP_EXIT_GAME=0` leaves both alone.
+//! The pause list itself also gets a "Quit game" row below Settings with
+//! the same link (`larp_game::pausequit`), once the event is ours: without
+//! that, choosing it would load the last save.
+//!
+//! `LARP_EXIT_GAME=0` leaves all of it alone.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,6 +59,8 @@ static WANTED: LazyLock<bool> =
     LazyLock::new(|| !std::env::var("LARP_EXIT_GAME").is_ok_and(|v| v.trim() == "0"));
 /// The title's enter function (0: not hooked).
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Reads naming the pause list that were left alone (the first few logged).
+static DECLINED: AtomicUsize = AtomicUsize::new(0);
 
 type Enter = unsafe extern "system" fn(*mut u8);
 
@@ -119,9 +125,13 @@ pub unsafe fn install(base: usize) {
 }
 
 /// Makes the Exit item bind to `SavingAvailable` when `out`, an inflated
-/// DirectStorage read, holds its binding exactly as the interface file does.
+/// DirectStorage read, holds its binding exactly as the interface file does;
+/// adds the Quit row when `out` is the pause list.
 pub fn patch_inflated(out: &mut [u8]) {
     if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT || !*WANTED {
+        return;
+    }
+    if add_quit_row(out, ORIGINAL.load(Ordering::Acquire) != 0) {
         return;
     }
     let last = out.len() - EXIT_BINDING.len();
@@ -139,5 +149,60 @@ pub fn patch_inflated(out: &mut [u8]) {
         if from > last {
             return;
         }
+    }
+}
+
+/// Puts the Quit row in `out` when it holds the pause list and Exit Game
+/// ends the title (`hooked`); whether it did.
+fn add_quit_row(out: &mut [u8], hooked: bool) -> bool {
+    if !hooked || !larp_game::pausequit::might_be_the_pause_list(out) {
+        return false;
+    }
+    if !larp_game::pausequit::add_quit_row(out) {
+        // Few reads name the list (the pause screen's and the list's own
+        // files), so each one left alone is told.
+        if DECLINED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(
+                bytes = out.len(),
+                "pause menu: a read naming the pause list was left alone (no list in it that takes the row)"
+            );
+        }
+        return false;
+    }
+    tracing::info!(
+        bytes = out.len(),
+        "pause menu: a Quit game row below Settings (the Game page's Exit, then the title ends)"
+    );
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_only_names_the_list_is_left_alone() {
+        let mut other = b"RBF0 STACK_Navigation_Root_Index PREFAB_List_Item_Settings".to_vec();
+        let before = other.clone();
+        assert!(!add_quit_row(&mut other, true));
+        assert_eq!(other, before);
+    }
+
+    /// With the first read of the title's pause screen
+    /// (`LARP_PAUSE_SCREEN_RBF`, a copy inflated from `data.rpf`; skipped
+    /// without it): no row until Exit Game ends the title, since the title's
+    /// own event loads the last save.
+    #[test]
+    fn the_quit_row_waits_for_the_event_to_be_ours() {
+        let Ok(path) = std::env::var("LARP_PAUSE_SCREEN_RBF") else {
+            return;
+        };
+        let mut list = std::fs::read(path).unwrap()[..0x1_0000].to_vec();
+        let before = list.clone();
+        assert!(!add_quit_row(&mut list, false));
+        assert_eq!(list, before);
+        assert!(add_quit_row(&mut list, true));
+        assert_ne!(list, before);
+        assert_eq!(list.len(), before.len());
     }
 }
