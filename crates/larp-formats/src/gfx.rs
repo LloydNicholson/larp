@@ -23,6 +23,10 @@ const PLACE_OBJECT_3: u16 = 70;
 pub const SYMBOL_CLASS: u16 = 76;
 /// A script: flags, a name, then an ActionScript 3 file ([`crate::abc`]).
 pub const DO_ABC: u16 = 82;
+/// The movie's settings: an ActionScript 3 movie says so here (flag 8).
+pub const FILE_ATTRIBUTES: u16 = 69;
+/// Scaleform's note of the exporter that wrote a `GFX` movie.
+pub const EXPORTER_INFO: u16 = 1000;
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -397,6 +401,34 @@ impl<'a> Movie<'a> {
         self.bodies(code)
     }
 
+    /// A movie of one empty frame with this one's header and its top-level
+    /// tags of the codes in `keep`, as they are and in their order, then
+    /// `padding` bytes (in a `Metadata` tag): a loader reads its length as
+    /// the movie's `bytesTotal`, so two copies differ in length by their
+    /// padding alone. `None` when `padding` is over 61.
+    #[must_use]
+    pub fn padded_copy(&self, keep: &[u16], padding: u8) -> Option<Vec<u8>> {
+        /// A `Metadata` tag: text and its NUL.
+        const METADATA: u16 = 77;
+        if padding > 61 {
+            return None;
+        }
+        let mut out = self.bytes.get(..self.first)?.to_vec();
+        // One frame.
+        out.get_mut(self.first - 2..self.first)?.copy_from_slice(&1u16.to_le_bytes());
+        for tag in self.tags.iter().filter(|tag| keep.contains(&tag.code)) {
+            out.extend(self.bytes.get(tag.start..tag.body.end)?);
+        }
+        out.extend(((METADATA << 6) | u16::from(padding + 1)).to_le_bytes());
+        out.extend(std::iter::repeat_n(b' ', usize::from(padding)));
+        out.push(0);
+        out.extend((SHOW_FRAME << 6).to_le_bytes());
+        out.extend((END << 6).to_le_bytes());
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+
     /// A copy of the movie in which each body replaces the shape it names,
     /// and every other tag is as it was. `None` when two bodies name one
     /// shape, or a body names no `DefineShape3` or more than one.
@@ -449,30 +481,6 @@ pub fn class_table(classes: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
         body.push(0);
     }
     Some(body)
-}
-
-/// The length of a [`padded_movie`] without padding.
-pub const PADDED_MOVIE_BYTES: usize = 20;
-
-/// A movie of one empty frame, [`PADDED_MOVIE_BYTES`] plus `padding` bytes
-/// long (the padding in a `Metadata` tag): a loader reads that length as
-/// the movie's `bytesTotal`. `padding` is at most 61.
-#[must_use]
-pub fn padded_movie(version: u8, padding: u8) -> Vec<u8> {
-    /// A `Metadata` tag: text and its NUL.
-    const METADATA: u16 = 77;
-    let padding = padding.min(61);
-    let mut bytes = vec![b'G', b'F', b'X', version, 0, 0, 0, 0];
-    // A frame rectangle of 0-bit fields, 24 frames a second, one frame.
-    bytes.extend([0, 0, 24, 1, 0]);
-    bytes.extend(((METADATA << 6) | u16::from(padding + 1)).to_le_bytes());
-    bytes.extend(std::iter::repeat_n(b' ', usize::from(padding)));
-    bytes.push(0);
-    bytes.extend((SHOW_FRAME << 6).to_le_bytes());
-    bytes.extend((END << 6).to_le_bytes());
-    let len = u32::try_from(bytes.len()).unwrap_or(0).to_le_bytes();
-    bytes[4..8].copy_from_slice(&len);
-    bytes
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -1108,13 +1116,39 @@ mod tests {
     }
 
     #[test]
-    fn a_padded_movie_is_a_movie_of_its_padded_length() {
+    fn a_padded_copy_keeps_the_header_tags_and_is_as_long_as_its_padding() {
+        let exporter = tag(super::EXPORTER_INFO, &[1, 4, 0, 0]);
+        let attributes = tag(super::FILE_ATTRIBUTES, &[9, 0, 0, 0]);
+        let mut bytes = movie(&[
+            exporter.clone(),
+            attributes.clone(),
+            tag(SHOW_FRAME, &[]),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        // Two frames: the count follows the 7-byte rectangle and the rate.
+        bytes[8 + 7 + 2] = 2;
+        let parsed = Movie::parse(&bytes).unwrap();
+        let keep = [super::EXPORTER_INFO, super::FILE_ATTRIBUTES];
+
+        let base = parsed.padded_copy(&keep, 0).unwrap();
         for padding in [0, 1, 2, 40] {
-            let bytes = super::padded_movie(0x0b, padding);
-            assert_eq!(bytes.len(), super::PADDED_MOVIE_BYTES + usize::from(padding));
-            let movie = Movie::parse(&bytes).unwrap();
-            assert_eq!(movie.timeline(), Some(Vec::new()));
+            let copy = parsed.padded_copy(&keep, padding).unwrap();
+
+            assert_eq!(copy.len(), base.len() + usize::from(padding));
+            assert_eq!(copy[..3], bytes[..3]);
+            assert_eq!(copy[3], bytes[3]);
+            let copied = Movie::parse(&copy).unwrap();
+            assert_eq!(copied.timeline(), Some(Vec::new()));
+            assert_eq!(copied.tag_bodies(super::EXPORTER_INFO).collect::<Vec<_>>(), [&[1u8, 4, 0, 0][..]]);
+            assert_eq!(copied.tag_bodies(super::FILE_ATTRIBUTES).collect::<Vec<_>>(), [&[9u8, 0, 0, 0][..]]);
+            assert_eq!(copied.tag_bodies(SHOW_FRAME).count(), 1);
+            // One frame, as the copy has.
+            assert_eq!(copy[copied.first - 2..copied.first], [1, 0]);
+            // The kept tags come first, as in the movie.
+            assert!(copy[copied.first..].starts_with(&[exporter.clone(), attributes.clone()].concat()));
         }
+        assert!(parsed.padded_copy(&keep, 62).is_none());
     }
 
     #[test]

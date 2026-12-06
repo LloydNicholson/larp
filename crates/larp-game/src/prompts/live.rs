@@ -94,15 +94,13 @@ pub(crate) const STOCK_CONSTRUCTOR: [u8; 6] = [
 const INT_VALUE: u8 = 0x03;
 
 /// The marker the hook answers [`MARKER_NAME`] with while `style` is the
-/// style now: a movie of the icon movie's `version`, as long as its
-/// smallest plus the style's number.
-pub(crate) fn marker(version: u8, style: u8) -> Vec<u8> {
-    gfx::padded_movie(version, style)
-}
-
-/// The icon movie's version byte, for its [`marker`].
-pub(crate) fn version(movie: &[u8]) -> Option<u8> {
-    movie.get(3).copied()
+/// style now: an empty movie with the icon movie `movie`'s header and its
+/// exporter's note and settings, as long as the style's number more than
+/// its marker of style 0. A screen loads only a movie of its own kind:
+/// without the settings that say ActionScript 3, the marker never finished
+/// loading on a screen and the style it gave was never read.
+pub(crate) fn marker(movie: &[u8], style: u8) -> Option<Vec<u8>> {
+    Movie::parse(movie)?.padded_copy(&[gfx::EXPORTER_INFO, gfx::FILE_ATTRIBUTES], style)
 }
 
 /// The icon movie's document class and picture classes, from its class
@@ -318,14 +316,14 @@ fn set_null(asm: &mut Asm, name: u32) {
         .op1(op::SETPROPERTY, name);
 }
 
-/// The code of each added static method, by name, with its parameter count.
-fn methods(abc: &mut Abc, n: &Names) -> Option<Vec<(u32, usize, Vec<u8>)>> {
+/// The code of each added static method, by name, with its parameter count;
+/// `marker_bytes` is the length of the marker of style 0.
+fn methods(abc: &mut Abc, n: &Names, marker_bytes: u32) -> Option<Vec<(u32, usize, Vec<u8>)>> {
     let marker_name = abc.string(MARKER_NAME);
     let plain_name = abc.string(PLAIN_NAME);
     let root = abc.string(&format!("{PLAIN_ROOT}."));
     let scope = abc.string("::");
     let dot = abc.string(".");
-    let marker_bytes = u32::try_from(gfx::PADDED_MOVIE_BYTES).ok()?;
     let mut found = Vec::new();
 
     // larpRegister(p)
@@ -533,6 +531,7 @@ const LOCALS: u32 = 5;
 /// title's: one script, a document class with a static initialiser, and
 /// pictures whose constructors are the stock one.
 pub(crate) fn following(movie: &[u8], style: u8) -> Option<Vec<u8>> {
+    let marker_bytes = u32::try_from(marker(movie, 0)?.len()).ok()?;
     let movie = Movie::parse(movie)?;
     let Classes {
         package,
@@ -591,7 +590,7 @@ pub(crate) fn following(movie: &[u8], style: u8) -> Option<Vec<u8>> {
             metadata: Vec::new(),
         });
     }
-    for (name, params, code) in methods(&mut abc, &n)? {
+    for (name, params, code) in methods(&mut abc, &n, marker_bytes)? {
         let method = abc.add_method(
             params,
             Body {
@@ -685,10 +684,55 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_is_as_much_longer_than_the_smallest_as_its_style() {
-        assert_eq!(marker(0x0b, 0).len(), gfx::PADDED_MOVIE_BYTES);
-        assert_eq!(marker(0x0b, 2).len(), gfx::PADDED_MOVIE_BYTES + 2);
-        assert!(Movie::parse(&marker(0x0b, 1)).is_some());
+    fn a_marker_is_an_empty_movie_of_the_icon_movie_s_kind_as_much_longer_as_its_style() {
+        let movie = scripted_icon_movie();
+
+        let base = marker(&movie, 0).unwrap();
+        let two = marker(&movie, 2).unwrap();
+
+        assert_eq!(two.len(), base.len() + 2);
+        assert_eq!(two[..4], movie[..4]);
+        let parsed = Movie::parse(&two).unwrap();
+        assert_eq!(parsed.timeline(), Some(Vec::new()));
+        assert_eq!(
+            parsed.tag_bodies(gfx::FILE_ATTRIBUTES).collect::<Vec<_>>(),
+            [&[9u8, 0, 0, 0][..]]
+        );
+        assert_eq!(parsed.tag_bodies(gfx::EXPORTER_INFO).count(), 1);
+        assert_eq!(parsed.tag_bodies(gfx::DO_ABC).count(), 0);
+        assert_eq!(parsed.tag_bodies(gfx::SYMBOL_CLASS).count(), 0);
+    }
+
+    #[test]
+    fn the_following_movie_reads_the_style_as_the_length_past_its_marker_of_style_0() {
+        let movie = scripted_icon_movie();
+        let base = u8::try_from(marker(&movie, 0).unwrap().len()).unwrap();
+        assert!(base < 0x80);
+
+        let abc = abc_of(&following(&movie, 1).unwrap());
+
+        let main = abc
+            .instances
+            .iter()
+            .position(|i| abc.qname_text(i.name) == Some((PACKAGE, "Main")))
+            .unwrap();
+        let marked = abc.classes[main]
+            .traits
+            .iter()
+            .find_map(|t| match t.kind {
+                TraitKind::Method { method, .. }
+                    if abc.qname_text(t.name) == Some(("", "larpMarked")) =>
+                {
+                    Some(method)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let code = &abc.bodies.iter().find(|b| b.method == marked).unwrap().code;
+        assert!(
+            code.windows(3)
+                .any(|w| w == [op::PUSHSHORT, base, op::SUBTRACT])
+        );
     }
 
     #[test]

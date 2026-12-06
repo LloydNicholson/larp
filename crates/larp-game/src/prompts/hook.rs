@@ -222,7 +222,8 @@ struct Kept {
     refused: Vec<(Box<[u8]>, Style)>,
     stored: Vec<Stored>,
     live: Vec<Live>,
-    markers: [Option<&'static [u8]>; 3],
+    /// Each kept original's markers made so far, by style number.
+    markers: Vec<(&'static [u8], u8, &'static [u8])>,
 }
 
 /// An icon movie's copies for prompts that change on screens already
@@ -243,7 +244,7 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     refused: Vec::new(),
     stored: Vec::new(),
     live: Vec::new(),
-    markers: [None; 3],
+    markers: Vec::new(),
 });
 
 /// Whether the icon movie is answered with the copy that follows a style
@@ -325,15 +326,26 @@ fn live_copies(original: &'static [u8], code: u8) -> (Option<&'static [u8]>, Opt
     (following, plain)
 }
 
-/// The marker for the style numbered `code`, in `original`'s version.
-fn marker(original: &[u8], code: u8) -> Option<&'static [u8]> {
-    let slot = usize::from(code);
-    let mut kept = kept();
-    if let Some(found) = kept.markers.get(slot)?.as_ref() {
+/// The marker for the style numbered `code`, made from the kept
+/// `original` (a marker copies its movie's header, so each original has
+/// its own).
+fn marker(original: &'static [u8], code: u8) -> Option<&'static [u8]> {
+    let made_before = |kept: &Kept| {
+        kept.markers
+            .iter()
+            .find(|(of, made_code, _)| std::ptr::eq(*of, original) && *made_code == code)
+            .map(|(_, _, made)| *made)
+    };
+    if let Some(found) = made_before(&kept()) {
         return Some(found);
     }
-    let made: &'static [u8] = Box::leak(live::marker(live::version(original)?, code).into_boxed_slice());
-    *kept.markers.get_mut(slot)? = Some(made);
+    let made = live::marker(original, code)?;
+    let mut kept = kept();
+    if let Some(found) = made_before(&kept) {
+        return Some(found);
+    }
+    let made: &'static [u8] = Box::leak(made.into_boxed_slice());
+    kept.markers.push((original, code, made));
     Some(made)
 }
 
@@ -1102,7 +1114,7 @@ mod tests {
         let style_now = |expected: usize| {
             let marked = ask(3, &marker_name, &nowhere);
             assert_eq!(marked.len(), 1);
-            assert_eq!(InMemory::parse(&marked[0]).unwrap().len, gfx::PADDED_MOVIE_BYTES + expected);
+            assert_eq!(InMemory::parse(&marked[0]).unwrap().len, live::marker(&scripted, 0).unwrap().len() + expected);
         };
         style_now(1);
         let plain = ask(3, &plain_name, &nowhere);

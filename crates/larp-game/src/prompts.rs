@@ -773,6 +773,11 @@ pub(crate) mod fixtures {
         // The script goes in before the end tag.
         let end = with_script.len() - 6;
         with_script.splice(end..end, tag(gfx::DO_ABC, &script_body));
+        // The title's movie opens with its exporter's note and its settings
+        // (ActionScript 3, network use), after the header.
+        let first = 8 + (5 + 4 * usize::from(with_script[8] >> 3)).div_ceil(8) + 4;
+        let opening = [tag(gfx::EXPORTER_INFO, &[1, 4, 0, 0]), tag(gfx::FILE_ATTRIBUTES, &[9, 0, 0, 0])].concat();
+        with_script.splice(first..first, opening);
         let len = u32::try_from(with_script.len()).unwrap().to_le_bytes();
         with_script[4..8].copy_from_slice(&len);
         with_script
