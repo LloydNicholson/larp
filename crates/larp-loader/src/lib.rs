@@ -22,6 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 mod console_insn;
+pub mod coverage;
 mod crash;
 mod detour;
 mod hooks;

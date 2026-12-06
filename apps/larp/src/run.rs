@@ -141,6 +141,12 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        // `LARP_MOVIE_DUMP=<folder>`: every UI movie the title loads is
+        // copied there (finding the code behind a menu).
+        let dump = std::env::var_os("LARP_MOVIE_DUMP").filter(|v| !v.is_empty());
+        if let Some(folder) = &dump {
+            larp_game::prompts::hook::dump_movies_to(folder.into());
+        }
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
@@ -166,6 +172,15 @@ pub fn run(
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
+            }
+        }
+        if style.is_none()
+            && dump.is_some()
+            && let Some(b) = build
+        {
+            match unsafe { larp_game::prompts::hook::install_dump_only(&image, b.key_prompts) } {
+                Ok(()) => println!("movies         copied to {}", std::path::Path::new(dump.as_ref().unwrap()).display()),
+                Err(refused) => println!("movies         not copied: {refused}"),
             }
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
@@ -249,6 +264,11 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // `LARP_HUD_MESSAGES=1`: what the title asks of its HUD manager (build 1.0.2.1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    if hash.eq_ignore_ascii_case(larp_game::KNOWN_BUILDS[0].blake3) {
+        unsafe { larp_hle::hudmsg::install(image.base()) };
+    }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
@@ -267,6 +287,26 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // `LARP_COVERAGE=<file>`: every title function's first run, with the
+    // menu state, for finding the code behind what is on screen. Last of
+    // the hooks: a hook placed after it would find traps, not its bytes.
+    if let Some(out) = std::env::var_os("LARP_COVERAGE").filter(|v| !v.is_empty()) {
+        static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        BASE.store(image.base(), std::sync::atomic::Ordering::Relaxed);
+        fn probe() -> String {
+            // SAFETY: the title's image, of the build checked below.
+            unsafe { larp_hle::mousehook::menu_state(BASE.load(std::sync::atomic::Ordering::Relaxed)) }
+        }
+        if !hash.eq_ignore_ascii_case(larp_game::KNOWN_BUILDS[0].blake3) {
+            println!("coverage       not used: its menu state is known for build 1.0.2.1 only");
+        } else {
+            // SAFETY: the mapped title image; no title thread runs yet.
+            match unsafe { larp_loader::coverage::install_on_image(image.base(), out.clone().into(), probe) } {
+                Ok(armed) => println!("coverage       {armed} functions trapped, written to {}", std::path::Path::new(&out).display()),
+                Err(e) => println!("coverage       not used: {e}"),
+            }
+        }
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
