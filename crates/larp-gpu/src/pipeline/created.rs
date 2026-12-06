@@ -25,10 +25,13 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`DRAWN_FILE`]: the keys of the graphics pipelines a draw asked for
+//! ([`note_drawn`]). [`DISPATCHED_FILE`]: the keys of the compute pipelines
+//! a dispatch asked for ([`note_dispatched`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -62,6 +65,12 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The keys of the compute pipelines a dispatch asked for, a line each
+/// ([`note_dispatched`]): a `drawn` hold makes those first
+/// (`make::hold_drawn`, `LARP_PIPELINE_HOLD=drawn`). Appended to, never
+/// aged or capped: the title's compute pipelines are one set of some
+/// 2,700, all created before its world.
+const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -158,6 +167,8 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    dispatched: HashSet<String>,
+    fresh_dispatched: Vec<String>,
 }
 
 impl Noted {
@@ -212,6 +223,19 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// A dispatch asked for the compute pipeline with `key` (called at most
+/// once per pipeline per run from `make::ready`).
+pub(crate) fn note_dispatched(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched.insert(key.to_owned()) {
+        noted.fresh_dispatched.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -223,6 +247,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_dispatched.is_empty()
         })
 }
 
@@ -237,6 +262,8 @@ struct Disk {
     shaders_whole: u64,
     quads: HashSet<String>,
     drawn: HashSet<String>,
+    /// The compute pipelines a dispatch of some run asked for.
+    dispatched: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -259,6 +286,7 @@ impl Disk {
             shaders_whole,
             quads: read_key_file(dir, QUADS_FILE),
             drawn: read_key_file(dir, DRAWN_FILE),
+            dispatched: read_key_file(dir, DISPATCHED_FILE),
         })
     }
 }
@@ -332,7 +360,7 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, any_dispatched) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -340,9 +368,16 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            // (Taken last, after the other files are written: [`save_dispatched`].)
+            !noted.fresh_dispatched.is_empty(),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+        && !any_dispatched
+    {
         return None;
     }
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
@@ -414,7 +449,41 @@ fn save_to(
             }
         }
     }
+    if let Err(e) = save_dispatched(dir, disk, noted) {
+        return Some(Err(e));
+    }
     Some(Ok((count, disk.keys.len())))
+}
+
+/// Appends the compute pipelines dispatches asked for that [`DISPATCHED_FILE`]
+/// lacks; what a failed write leaves unwritten is put aside again.
+fn save_dispatched(dir: &Path, disk: &mut Disk, noted: &Mutex<Option<Noted>>) -> io::Result<()> {
+    let fresh = {
+        let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+        match noted.as_mut() {
+            Some(noted) => std::mem::take(&mut noted.fresh_dispatched),
+            None => return Ok(()),
+        }
+    };
+    let new: Vec<String> = fresh.into_iter().filter(|key| !disk.dispatched.contains(key)).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let written = OpenOptions::new().create(true).append(true).open(dir.join(DISPATCHED_FILE)).and_then(|mut file| {
+        file.write_all(new.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+    });
+    match written {
+        Ok(()) => {
+            disk.dispatched.extend(new);
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                noted.fresh_dispatched.extend(new);
+            }
+            Err(e)
+        }
+    }
 }
 
 fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
@@ -507,6 +576,11 @@ pub(crate) fn quads() -> HashSet<String> {
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
+}
+
+/// The keys of the compute pipelines dispatches of earlier runs asked for.
+pub(crate) fn dispatched() -> HashSet<String> {
+    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DISPATCHED_FILE))
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
@@ -788,6 +862,41 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatched_pipeline_keys_save_alone_deduplicate_and_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-dispatched-keys-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Only dispatches noted: the save still writes them.
+        let noted = Mutex::new(Some(Noted {
+            dispatched: HashSet::from(["c1".to_owned(), "c2".to_owned()]),
+            fresh_dispatched: vec!["c1".to_owned(), "c2".to_owned()],
+            ..Noted::default()
+        }));
+        let mut disk = None;
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert_eq!(read_key_file(&dir, DISPATCHED_FILE), HashSet::from(["c1".to_owned(), "c2".to_owned()]));
+        assert!(noted.lock().unwrap().as_ref().unwrap().fresh_dispatched.is_empty());
+        {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.fresh_dispatched.push("c1".to_owned());
+            n.fresh_dispatched.push("c3".to_owned());
+        }
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let raw = std::fs::read_to_string(dir.join(DISPATCHED_FILE)).unwrap();
+        assert_eq!(raw.lines().collect::<Vec<_>>(), vec!["c1", "c2", "c3"]);
+        // Nothing noted since: no save.
+        assert!(save_to(&dir, &mut disk, &noted, append_shaders).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
