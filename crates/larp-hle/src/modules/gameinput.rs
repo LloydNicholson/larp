@@ -15,8 +15,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,42 @@ pub fn xinput_pad_present() -> bool {
 #[cfg(not(windows))]
 pub fn xinput_pad_present() -> bool {
     false
+}
+
+/// Whether the host had a pad at the poll thread's last look: 0 before
+/// its first, 1 none, 2 at least one.
+static HOST_PADS: AtomicU8 = AtomicU8::new(0);
+
+/// Called when the host's first pad connects or its last one goes.
+static ON_HOST_PADS: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Has `callback` called, on the poll thread, with whether the host has a
+/// pad: at the poll thread's first look and whenever that changes (the
+/// first pad connected, the last one gone), so that what follows the
+/// device in use (the button prompts) can change with it. It runs between
+/// polls: it must return at once. Set once; false when one was set before.
+pub fn on_host_pads_changed(callback: fn(bool)) -> bool {
+    let set = ON_HOST_PADS.set(callback).is_ok();
+    if set && let now @ (1 | 2) = HOST_PADS.load(Ordering::Relaxed) {
+        callback(now == 2);
+    }
+    set
+}
+
+/// Notes whether the host has a pad now, and calls [`on_host_pads_changed`]'s
+/// callback when that changed.
+fn note_host_pads(any: bool) {
+    let now = if any { 2 } else { 1 };
+    let before = HOST_PADS.swap(now, Ordering::Relaxed);
+    if before == now {
+        return;
+    }
+    if before != 0 {
+        tracing::info!(connected = any, "host pads: the first connected or the last gone");
+    }
+    if let Some(callback) = ON_HOST_PADS.get() {
+        callback(any);
+    }
 }
 
 /// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
@@ -767,6 +803,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        note_host_pads(pads.iter().any(Option::is_some));
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

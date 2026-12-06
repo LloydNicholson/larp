@@ -137,7 +137,8 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
+    //   LARP_PROMPTS=auto (default), chosen at start and again whenever the
+    //   host's first pad connects or its last one goes (`follow_pads_with_prompts`):
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
     //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
@@ -154,34 +155,44 @@ pub fn run(
         if let Some(folder) = &dump {
             larp_game::prompts::hook::dump_movies_to(folder.into());
         }
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+        let forced = match env_lc.as_deref() {
+            Some("xbox") => Some(None),
+            Some("playstation" | "ps" | "dualsense") => Some(Some(larp_game::prompts::Style::PlayStation)),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Some(larp_game::prompts::Style::KeyCaps)),
+            _ => None,
         };
-        if let Some(style) = style {
+        // `auto`: the prompts follow the pads, so the hook is placed even
+        // while the title's own Xbox prompts are the ones shown.
+        let follow = forced.is_none();
+        let style = forced.unwrap_or_else(auto_prompt_style);
+        // Key caps may be drawn at any time while following: with the
+        // keyboard's bindings when mouse & keyboard is on.
+        if (follow || style == Some(larp_game::prompts::Style::KeyCaps))
+            && larp_hle::modules::gameinput::mouse::mnk_enabled()
+        {
+            larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+        }
+        if (style.is_some() || follow)
+            && let Some(b) = build
+        {
             let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                Some(larp_game::prompts::Style::PlayStation) => "PlayStation symbols",
+                Some(larp_game::prompts::Style::KeyCaps) => "Keyboard key caps",
+                None => "Xbox (the title's own)",
             };
-            
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
-            }
-            
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+            let follows = if follow { ", following pads as they connect and go" } else { "" };
+            match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                Ok(()) => {
+                    println!("prompts        {label}: hook placed{follows}");
+                    if follow {
+                        follow_pads_with_prompts();
+                    }
                 }
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
         if style.is_none()
+            && !follow
             && dump.is_some()
             && let Some(b) = build
         {
@@ -662,6 +673,49 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
     style
+}
+
+/// `LARP_PROMPTS=auto` after the start: whenever the host's first pad
+/// connects or its last one goes, the prompt style is picked again (as
+/// [`auto_prompt_style`] does, with the poll thread's word for whether a pad
+/// is there in place of asking XInput) and the icon movie's later loads are
+/// answered in it. On a thread of its own: the poll thread only hands the
+/// change over, and a PlayStation pad's HID entry may show up a moment
+/// after its pad does.
+fn follow_pads_with_prompts() {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    static PADS: Mutex<Option<bool>> = Mutex::new(None);
+    static CHANGED: Condvar = Condvar::new();
+    fn changed(any: bool) {
+        *PADS.lock().unwrap_or_else(PoisonError::into_inner) = Some(any);
+        CHANGED.notify_one();
+    }
+    let started = std::thread::Builder::new().name("prompts: pads".into()).spawn(|| {
+        use larp_hle::modules::gameinput;
+        loop {
+            let mut any = {
+                let mut pads = PADS.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(any) = pads.take() {
+                        break any;
+                    }
+                    pads = CHANGED.wait(pads).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Some(newer) = PADS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                any = newer;
+            }
+            let style = pick_prompt_style(gameinput::mouse::controls_mode(), gameinput::playstation_pad_present, || any);
+            larp_game::prompts::hook::set_style(style);
+        }
+    });
+    match started {
+        Ok(_) => {
+            larp_hle::modules::gameinput::on_host_pads_changed(changed);
+        }
+        Err(e) => tracing::warn!(error = %e, "prompts: not following pads: no thread"),
+    }
 }
 
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed

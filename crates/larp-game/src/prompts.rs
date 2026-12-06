@@ -7,8 +7,10 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. Prompts follow a device change ([`hook::set_style`])
+//! from the icon movie's next load (a screen or menu opened after it); they
+//! do not follow rebinding, and the title's animated prompts keep their own
+//! pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
