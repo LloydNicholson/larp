@@ -2164,11 +2164,18 @@ fn create() -> windows::core::Result<Host> {
                 desc.VendorId
             };
             larp_shader::emit::set_host_vendor(vendor);
+            larp_shader::emit::set_host_on_wine(on_wine());
             tracing::info!(
                 vendor = format_args!("{:#06x}", desc.VendorId),
                 raw_clamp = larp_shader::emit::raw_clamp(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 "host device: adapter vendor"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }
         if native {
