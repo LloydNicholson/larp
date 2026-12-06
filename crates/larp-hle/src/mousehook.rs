@@ -280,6 +280,30 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
     false
 }
 
+/// The title's menu state, for `LARP_COVERAGE`'s state lines: the front
+/// end and pause flags, and whether the pause and shop menus are shown.
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1.
+pub unsafe fn menu_state(base: usize) -> String {
+    // SAFETY: the caller's build; the RVAs lie in its `.data`.
+    unsafe {
+        let flag = |rva: usize| *((base + rva) as *const u8);
+        let mut s = format!(
+            "frontend={} user_pause={} menu_pause={} sys_pause={}",
+            flag(UI_FRONTEND_ACTIVE),
+            flag(USER_PAUSE),
+            flag(MENU_PAUSE),
+            flag(SYS_PAUSE)
+        );
+        if let Some((entries, count)) = hud_table(base) {
+            let shown = |hash| u8::from(hud_comp_visible(base, entries, count, hash));
+            s += &format!(" pause_menu={} shop_menu={}", shown(HUD_PAUSE_MENU), shown(HUD_SHOP_MENU));
+        }
+        s
+    }
+}
+
 /// The HUD table, when it is there: `(entries, count)`.
 unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`; the

@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod exitgame;
 pub mod firstperson;
 mod host;
+pub mod hudmsg;
 pub mod mousehook;
 pub mod modules;
 mod registry;

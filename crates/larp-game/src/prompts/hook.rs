@@ -89,6 +89,16 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// until then.
 static STYLE: OnceLock<Style> = OnceLock::new();
 
+/// The largest movie `LARP_MOVIE_DUMP` copies.
+const LARGEST_DUMPED_BYTES: usize = 64 << 20;
+
+/// `LARP_MOVIE_DUMP`: the folder every movie the store hands over is
+/// copied to, with an `index.txt` of what was asked for when.
+static DUMP: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Placed by [`install_dump_only`]: the icon movie is left as it is.
+static DUMP_ONLY: AtomicBool = AtomicBool::new(false);
+
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -213,11 +223,16 @@ impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
     /// header or larger than this module copies.
     fn parse(text: &'a str) -> Option<Self> {
+        Self::parse_up_to(text, LARGEST_MOVIE_BYTES)
+    }
+
+    /// As [`InMemory::parse`], with movies up to `largest` bytes.
+    fn parse_up_to(text: &'a str, largest: usize) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        (address != 0 && (gfx::HEADER_BYTES..=largest).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -429,6 +444,87 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     }
 }
 
+/// The file a dumped movie is written to: its number and its name, with
+/// anything but letters, digits, `.`, `-` and `_` as `_`, at most 96 long.
+fn dump_file_name(number: usize, name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .take(96)
+        .collect();
+    format!("{number:04}_{safe}.gfx")
+}
+
+/// `LARP_MOVIE_DUMP=<folder>`: every movie is copied there, whatever the
+/// prompts. Set before [`install`] or [`install_dump_only`].
+pub fn dump_movies_to(folder: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = DUMP.set(folder);
+}
+
+/// Notes a request in the dump's index and, for a movie handed over, copies
+/// it; nothing when no dump was asked for.
+///
+/// # Safety
+///
+/// `answer` names bytes the title holds readable for this call when the
+/// request hands a movie over.
+unsafe fn dump(request: Request, name: UiString, answer: &str) {
+    use std::io::Write;
+    let Some(folder) = DUMP.get() else { return };
+    // SAFETY: the name in the caller's record, owned by the caller.
+    let name = unsafe { UiText::read(name) };
+    let name = name.as_ref().map_or("", UiText::as_str);
+    let mut line = format!("{request:?} name={name} answer={answer}");
+    if request == Request::HandedOver
+        && let Some(memory) = InMemory::parse_up_to(answer, LARGEST_DUMPED_BYTES)
+    {
+        let number = DUMPED.fetch_add(1, Ordering::Relaxed);
+        let file = dump_file_name(number, if name.is_empty() { memory.tag } else { name });
+        // SAFETY: forwarded from the caller; copied at once, since the
+        // store reuses its buffer.
+        let bytes = unsafe { std::slice::from_raw_parts(memory.address as *const u8, memory.len) }.to_vec();
+        let written = std::fs::write(folder.join(&file), &bytes);
+        line += &format!(" file={file} bytes={} written={}", bytes.len(), written.is_ok());
+    }
+    if let Ok(mut index) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("index.txt")) {
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let _ = writeln!(index, "{unix} {line}");
+    }
+}
+
+/// [`install`] for the dump alone: the icon movie stays as it is.
+///
+/// # Safety
+///
+/// As [`install`].
+pub unsafe fn install_dump_only(image: &LoadedImage, offsets: HookOffsets) -> Result<(), Refused> {
+    let assign_string = image.code_address(offsets.string_assign.0)?;
+    let slot = offsets.movie_address_builder.0;
+    // SAFETY: no title thread runs, per the caller.
+    let build_address = unsafe { image.read_pointer(slot) }?;
+    let builder_offset = build_address
+        .checked_sub(image.base())
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or(Refused::NotATitlePointer)?;
+    if image.code_address(builder_offset).is_err() {
+        return Err(Refused::NotATitlePointer);
+    }
+    // SAFETY: as in `install`.
+    let title = unsafe {
+        Title {
+            build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
+            assign_string: std::mem::transmute::<usize, AssignString>(assign_string),
+        }
+    };
+    TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
+    DUMP_ONLY.store(true, Ordering::Relaxed);
+    let hook: BuildAddress = movie_address;
+    // SAFETY: no title thread runs, per the caller.
+    unsafe { image.write_pointer(slot, hook as usize) }?;
+    Ok(())
+}
+
 /// The title's movie address function, with the icon movie's address
 /// replaced by our copy's.
 ///
@@ -455,6 +551,12 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    // SAFETY: the store has just read a handed-over movie into the bytes
+    // the answer names.
+    unsafe { dump(request, name, answer.as_str()) };
+    if DUMP_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };
@@ -567,6 +669,23 @@ mod tests {
         };
 
         assert_eq!(read, [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn a_dumped_movie_is_named_by_its_number_and_a_safe_form_of_its_name() {
+        assert_eq!(super::dump_file_name(7, "ui/pause_menu.gfx"), "0007_ui_pause_menu.gfx.gfx");
+        assert_eq!(super::dump_file_name(12, ""), "0012_.gfx");
+        assert_eq!(super::dump_file_name(1, &"x".repeat(200)).len(), 5 + 96 + 4);
+    }
+
+    #[test]
+    fn a_movie_larger_than_the_icon_movies_limit_is_named_for_dumping() {
+        let text = format!("memory:$1000,{},3:store", LARGEST_MOVIE_BYTES + 1);
+        assert_eq!(InMemory::parse(&text), None);
+        assert_eq!(
+            InMemory::parse_up_to(&text, super::LARGEST_DUMPED_BYTES),
+            Some(InMemory { address: 0x1000, len: LARGEST_MOVIE_BYTES + 1, tag: "store" })
+        );
     }
 
     #[test]
