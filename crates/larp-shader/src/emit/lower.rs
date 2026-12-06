@@ -7208,6 +7208,15 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
+        // The ray-tracing structure builder's atomics (`LARP_BVH_FENCES`, on by
+        // default on AMD): the leaf and node writes before one are made visible
+        // to every thread group first.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && super::bvh_fences_enabled()
+            && crate::spill::is_spilled(self.x.native)
+        {
+            self.memory_fence();
+        }
         if let Some(live) = live {
             let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
@@ -7369,6 +7378,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode 2): the buffer writes before it
+    /// are visible to every thread group before the accesses after it.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }

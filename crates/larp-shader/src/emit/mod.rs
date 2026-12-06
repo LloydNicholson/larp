@@ -202,6 +202,24 @@ pub fn raw_clamp() -> bool {
     set.unwrap_or_else(|| HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed) != 0x1002)
 }
 
+/// `LARP_BVH_FENCES`: whether an atomic of the console's ray-tracing
+/// structure builder (the compute programs that read a spilled user-data
+/// table, [`crate::spill::is_spilled`]) is preceded by a UAV device memory
+/// fence (`dx.op.barrier` mode 2), so the leaf and node writes before it are
+/// visible to every thread group. On by default on an AMD host adapter
+/// (port of VIctory-Belobug-AMD 72e748ea / Darner `builder_fences`, through
+/// iceboerg00/larp-amd 19bb0d2), off elsewhere; `0` / `1` say otherwise.
+/// Part of the translation: the shader cache keys on it.
+pub fn bvh_fences_enabled() -> bool {
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| match std::env::var("LARP_BVH_FENCES").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    set.unwrap_or_else(|| HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed) == 0x1002)
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

@@ -72,11 +72,13 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) and whether buffer offsets are clamped (by default
-        // on the host's vendor): known once the host is made, as it is now.
+        // for them then), whether buffer offsets are clamped and whether the
+        // structure builder's atomics are fenced (both by default on the
+        // host's vendor): known once the host is made, as it is now.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::raw_clamp()),
+            u8::from(larp_shader::emit::bvh_fences_enabled()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

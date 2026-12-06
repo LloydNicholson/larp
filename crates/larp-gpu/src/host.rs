@@ -2167,6 +2167,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 vendor = format_args!("{:#06x}", desc.VendorId),
                 raw_clamp = larp_shader::emit::raw_clamp(),
+                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 "host device: adapter vendor"
             );
         }

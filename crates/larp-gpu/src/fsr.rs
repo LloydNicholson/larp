@@ -232,6 +232,26 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
     tracing::warn!(kind, "upscaler: the FidelityFX runtime says: {}", text.trim_end());
 }
 
+/// `LARP_FSR_VERSION` (unset: the runtime's own pick): pins AMD's FSR
+/// upscaler to the first version the runtime offers whose name is the value
+/// or starts with it and a dot (`3` takes 3.1.x, as on an RX 9000 card that
+/// would get FSR 4). A value the runtime does not offer is said once and
+/// leaves its pick. From iceboerg00/larp-amd 19bb0d2.
+fn pinned_version() -> Option<ffx::OverrideVersion> {
+    let want = std::env::var("LARP_FSR_VERSION").ok()?;
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let offered = ffx::versions(ffx::Library::Amd, ffx::CREATE_UPSCALE);
+    let Some((id, name)) = offered.into_iter().find(|(_, name)| name == want || name.starts_with(&format!("{want}."))) else {
+        tracing::warn!(requested = want, "FSR: no upscaler version the runtime offers matches LARP_FSR_VERSION; its own pick stands");
+        return None;
+    };
+    tracing::info!(requested = want, selected = %name, id = format_args!("{id:#x}"), "FSR: upscaler version pinned (LARP_FSR_VERSION)");
+    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id })
+}
+
 /// The version description in the chain of the title's creation, if it has
 /// one.
 fn title_version(desc: *const u8) -> Option<u32> {
@@ -276,6 +296,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = (library == ffx::Library::Amd).then(pinned_version).flatten();
+    // The chain is linked from its end: backend, then the title's version,
+    // then the pin (`LARP_FSR_VERSION`), each where there is one.
+    if let Some(pin) = override_desc.as_mut() {
+        if version.is_some() {
+            version_desc.header.next = &mut pin.header;
+        } else {
+            backend.header.next = &mut pin.header;
+        }
+    }
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
