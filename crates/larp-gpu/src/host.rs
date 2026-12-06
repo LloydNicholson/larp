@@ -1978,6 +1978,23 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            // Under Proton, DXVK's DXGI may report an NVIDIA card as AMD's
+            // (its NVIDIA hiding while NVAPI is off). The clamp exists for
+            // NVIDIA under vkd3d-proton, so a name that says NVIDIA keeps it.
+            let name = String::from_utf16_lossy(&desc.Description);
+            let vendor = if desc.VendorId == 0x1002 && name.to_ascii_uppercase().contains("NVIDIA") {
+                0x10de
+            } else {
+                desc.VendorId
+            };
+            larp_shader::emit::set_host_vendor(vendor);
+            tracing::info!(
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                raw_clamp = larp_shader::emit::raw_clamp(),
+                "host device: adapter vendor"
+            );
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
