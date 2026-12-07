@@ -180,8 +180,12 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when a tag runs past the range.
+/// `None` when `range` is out of bounds (including `range.start > range.end`)
+/// or a tag runs past the range.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -1171,5 +1175,16 @@ mod tests {
     fn a_script_tag_s_file_starts_after_its_flags_and_name() {
         assert_eq!(super::abc_start(b"\x01\0\0\0frame1\0ABC"), Some(11));
         assert_eq!(super::abc_start(b"\x01\0\0\0no end"), None);
+    }
+
+    #[test]
+    fn truncated_movie_and_sprite_headers_are_refused() {
+        // 9 bytes: valid magic and header length (9), field_bits = 0 => first tag at 13 > 9.
+        let truncated_movie = b"GFX\x0b\x09\x00\x00\x00\x00";
+        assert!(Movie::parse(truncated_movie).is_none());
+
+        // DEFINE_SPRITE with only the 2-byte id and no 2-byte frame count.
+        let truncated_sprite = movie(&[tag(DEFINE_SPRITE, &[1, 0]), tag(END, &[])]);
+        assert!(Movie::parse(&truncated_sprite).unwrap().sprites().is_none());
     }
 }
