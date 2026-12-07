@@ -1614,19 +1614,19 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+        // A window whose copy is in the card's memory is not let go after 2 s
+        // when the card is at its target (upstream 8265eab): an RX 6800 XT
+        // faulted in a freed heap of placed buffers right after loading a
+        // save (the fork larp-amd, a3c5441, its issue 236). It waits as long
+        // as any other.
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
