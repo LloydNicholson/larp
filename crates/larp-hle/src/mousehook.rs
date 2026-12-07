@@ -55,6 +55,10 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image base once the build is recognised (look prologue matches), whether
+/// or not the direct camera is on: [`paused_for_streaming`] reads the pause flags
+/// through it.
+static READ_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -356,16 +360,50 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title is on a pause menu, the map or a front-end screen, with a
+/// player in the world (for `larp_gpu::pager`'s loan past a lowered stream
+/// budget). Never true for another build.
+fn paused_for_streaming() -> bool {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        READ_BASE.store(base, Ordering::Release);
+        // The pager lends past a lowered stream budget while the title is on a
+        // menu or the map (not while it loads, before there is a player).
+        larp_gpu::pager::set_paused_probe(paused_for_streaming);
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
