@@ -1650,8 +1650,12 @@ impl Presenting {
         let called = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        // (Counted on the title's thread and the pacer's alike.)
-        crate::submitzones::present_part(crate::submitzones::PRESENT_SWAP, called);
+        let part = if PACING.with(std::cell::Cell::get) {
+            crate::submitzones::PRESENT_PACER
+        } else {
+            crate::submitzones::PRESENT_SWAP
+        };
+        crate::submitzones::present_part(part, called);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -2267,7 +2271,9 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let locking = Instant::now();
     let mut presenting = held(&PRESENTING);
+    crate::submitzones::present_part(crate::submitzones::PRESENT_LOCK, locking);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2649,8 +2655,14 @@ fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> I
     since + took + step
 }
 
+thread_local! {
+    /// Whether this thread is the pacer's (its Present calls are counted apart).
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);

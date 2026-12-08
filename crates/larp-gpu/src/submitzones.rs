@@ -107,7 +107,12 @@ static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const PRESENT_RELEASE: usize = 0;
 pub(crate) const PRESENT_HOST: usize = 1;
 pub(crate) const PRESENT_SWAP: usize = 2;
-const PRESENT_PARTS: usize = 3;
+/// The title's thread waiting for frame generation's lock, which the
+/// pacer's thread holds while it shows a picture.
+pub(crate) const PRESENT_LOCK: usize = 3;
+/// The pacer's own swap chain Present calls (not on the title's thread).
+pub(crate) const PRESENT_PACER: usize = 4;
+const PRESENT_PARTS: usize = 5;
 
 /// Microseconds in each part of the title's present since the last line.
 static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
@@ -184,10 +189,13 @@ pub(crate) fn report(frames: f64) {
         std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     tracing::info!(
         "the title's present by part (LARP_CARD_TIMES), ms per frame: what queues held, run {:.2}; the host's \
-         present {:.2}, of it in the swap chain's Present calls {:.2}",
+         present {:.2}, of it in the swap chain's Present calls {:.2} and waiting for frame generation's lock \
+         {:.2}; the frame pacer's own Present calls {:.2}",
         p[PRESENT_RELEASE],
         p[PRESENT_HOST],
-        p[PRESENT_SWAP]
+        p[PRESENT_SWAP],
+        p[PRESENT_LOCK],
+        p[PRESENT_PACER]
     );
 }
 
