@@ -442,6 +442,30 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [card_copies, owned, taken_wc, uploaded] = crate::shadow::card_held();
+    let [pieces, own_pieces, resting, large] = crate::pieces::held();
+    let [buffer_heaps, tile_heaps] = crate::heaps::card_census();
+    tracing::info!(
+        buffer_heaps = buffer_heaps[0],
+        buffer_heaps_free_mb = mb(buffer_heaps[1]),
+        buffer_heaps_largest_free_mb = mb(buffer_heaps[2]),
+        tile_heaps = tile_heaps[0],
+        tile_heaps_free_mb = mb(tile_heaps[1]),
+        chunks_moved = crate::sparse::moved()[0],
+        chunks_moved_mb = mb(crate::sparse::moved()[1]),
+        "card memory heaps of placed buffers"
+    );
+    tracing::info!(
+        copies_card_mb = mb(card_copies),
+        copies_owned_mb = mb(owned),
+        copies_taken_wc_mb = mb(taken_wc),
+        copies_uploaded_mb = mb(uploaded),
+        geometry_pieces_mb = mb(pieces),
+        geometry_own_mb = mb(own_pieces),
+        geometry_resting_mb = mb(resting),
+        geometry_large_buffers = large,
+        "card memory copies and geometry"
+    );
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,

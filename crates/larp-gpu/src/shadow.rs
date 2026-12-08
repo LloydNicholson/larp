@@ -304,6 +304,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// For the card memory summary (`crate::cardmem`), bytes in the card's
+/// memory of: big title buffers' copies ([`CARD_BYTES`]), copies of memory
+/// the GPU owns, of them the write-combined heap's taken buffers, and
+/// buffer objects' copies.
+pub(crate) fn card_held() -> [u64; 4] {
+    let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    [r(&CARD_BYTES[0]), r(&OWNED_LIVE[1]), r(&TAKEN_LIVE[1]), r(&UPLOADED_LIVE[1])]
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
