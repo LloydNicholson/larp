@@ -388,16 +388,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if frame % 600 == 0 {
-        tracing::debug!(
-            level = p.level,
-            pool_mb = used >> 20,
-            budget_mb = budget >> 20,
-            refused,
-            card_over,
-            bands = BAND_CALLS.load(Relaxed),
-            "streaming pressure"
-        );
+    if frame % SUMMARY_FRAMES == 0 {
+        summary(p.level, used, budget, refused);
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
@@ -411,6 +403,55 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
+    drop(g);
+    // The pool's budget follows a new scene's demand while the card has room
+    // (`crate::pager` "The elastic budget"), outside the pressure's lock.
+    if let Some(f) = figures() {
+        crate::pager::elastic_tick(f.used, f.target());
+    }
+}
+
+/// Frames between two [`summary`] lines (about half a minute at 30).
+const SUMMARY_FRAMES: u64 = 900;
+
+/// The card's memory in one line, in every build: the use against the
+/// budget and target, the streamed textures' heaps and what they hold, the
+/// compaction (`crate::mips` `compact`), the pool and the pressure. The
+/// figures a run on a small card is judged by.
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+    let mb = |b: u64| b >> 20;
+    let Some(f) = figures() else { return };
+    let (heaps, taken) = crate::texheap::blocks()
+        .zip(crate::texheap::bytes())
+        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
+    let a = crate::hostmem::now();
+    let pools = a
+        .largest(crate::hostmem::Place::Card)
+        .iter()
+        .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    tracing::info!(
+        pools = %pools,
+        free_in_layer_heaps_mb = free,
+        card_mb = mb(f.used),
+        budget_mb = mb(f.budget),
+        target_mb = mb(f.target()),
+        heaps_mb = mb(heaps),
+        taken_mb = mb(taken),
+        kept_mb = mb(crate::mips::kept_bytes()),
+        moved,
+        moved_mb = mb(moved_bytes),
+        dropped,
+        no_room,
+        pool_mb = mb(pool),
+        pool_budget_mb = mb(pool_budget),
+        refused,
+        level,
+        "card memory summary"
+    );
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -541,10 +582,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+        let [moved, moved_bytes, kept, refused] = crate::mips::compacted();
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB of them taken, {} MB in heaps of one texture; \
+             compacted since the start: {moved} textures moved ({} MB), {kept} kept ones dropped from sparse heaps, \
+             {refused} moves with no room",
             mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+            mb(taken),
+            mb(all.saturating_sub(pooled)),
+            mb(moved_bytes)
         )
     });
     format!(
