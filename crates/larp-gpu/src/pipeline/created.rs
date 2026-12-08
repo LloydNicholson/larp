@@ -461,10 +461,7 @@ fn save_to(
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
-            file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
+        match append_quads(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
@@ -499,10 +496,9 @@ fn save_dispatched(dir: &Path, disk: &mut Disk, noted: &Mutex<Option<Noted>>) ->
     if new.is_empty() {
         return Ok(());
     }
-    let written = OpenOptions::new().create(true).append(true).open(dir.join(DISPATCHED_FILE)).and_then(|mut file| {
-        file.write_all(new.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-    });
-    match written {
+    // A line file of keys as the quads' is: an append after a torn one
+    // starts on its own line ([`append_quads`]).
+    match append_quads(&dir.join(DISPATCHED_FILE), &new) {
         Ok(()) => {
             disk.dispatched.extend(new);
             Ok(())
@@ -514,6 +510,26 @@ fn save_dispatched(dir: &Path, disk: &mut Disk, noted: &Mutex<Option<Noted>>) ->
             Err(e)
         }
     }
+}
+
+fn append_quads(path: &Path, keys: &[String]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut batch = String::new();
+    // Check the file on every append. A failed write since Disk::read
+    // may have left the last key without its newline.
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            batch.push('\n');
+        }
+    }
+    for key in keys {
+        batch.push_str(key);
+        batch.push('\n');
+    }
+    file.write_all(batch.as_bytes())
 }
 
 fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
