@@ -478,6 +478,9 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     let equal_count = Arc::new(AtomicUsize::new(0));
     let not_judged_count = Arc::new(AtomicUsize::new(0));
     let false_diff_count = Arc::new(AtomicUsize::new(0));
+    // The writer starts only once both readers run: where threads start slowly
+    // (Wine), the writer's loop could otherwise end before either reader compared.
+    let started = Arc::new(std::sync::Barrier::new(3));
 
     let readers: Vec<_> = (0..2)
         .map(|_| {
@@ -487,8 +490,10 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
             let equal_count = equal_count.clone();
             let not_judged_count = not_judged_count.clone();
             let false_diff_count = false_diff_count.clone();
+            let started = started.clone();
             std::thread::spawn(move || {
                 let mut local = [0u8; LEN];
+                started.wait();
                 while !done.load(Ordering::Acquire) {
                     let outcome = rb.compare_seqlocked(|| {
                         for (dst, src) in local.iter_mut().zip(storage.iter()) {
@@ -512,8 +517,16 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         })
         .collect();
 
+    // At least 20,000 landings; past those, landings go on (yielding between
+    // them, for at most 10 s) until a reader has caught a quiet window, so the
+    // `equal_count > 0` check below does not depend on how threads are scheduled.
+    const MIN_STEPS: u32 = 20_000;
     let mut scratch = [0u8; LEN];
-    for step in 1u32..=20_000 {
+    let mut step = 0u32;
+    started.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        step += 1;
         let byte = (step & 0xFF) as u8;
         scratch.fill(byte);
         let hash = *blake3::hash(&scratch).as_bytes();
@@ -524,6 +537,12 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         rb.finish_land(Some(hash));
         if step % 16 == 0 {
             rb.finish_upload(hash);
+        }
+        if step >= MIN_STEPS {
+            if equal_count.load(Relaxed) > 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::yield_now();
         }
     }
 
