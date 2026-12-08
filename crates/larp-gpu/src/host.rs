@@ -1041,7 +1041,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let direct = crate::heapfeed::direct_bytes();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && direct == 0 {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1058,7 +1059,8 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; the fed heap's \
-         copies sent early, before a submission, {:.1} times",
+         copies sent early, before a submission, {:.1} times; the fed heap written straight into card memory \
+         the CPU maps, with no copy, {:.2} MB",
         h.0,
         h.1,
         o.0,
@@ -1072,6 +1074,7 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
         n(EARLY_SENDS.swap(0, Ordering::Relaxed)),
+        mb(direct),
     );
 }
 
@@ -2164,6 +2167,19 @@ struct PresentsAhead {
 }
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
+
+/// How the host gives card memory the CPU maps ([`Host::mapped_kind`]).
+#[derive(Clone, Copy)]
+enum MappedKind {
+    /// D3D12's `GPU_UPLOAD` heaps.
+    GpuUpload,
+    /// NVAPI's CPU-visible video memory.
+    Cvv,
+}
+
+/// The private data key under which a buffer placed in an NVAPI CVV heap
+/// keeps that heap alive.
+const CVV_HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
 
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
@@ -18237,55 +18253,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
-                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
-                crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
-            } else if self.is_discrete_nvidia()
-                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
-            {
-                if crate::nvapi::has_expanded_bar(total) {
-                    let mib = total >> 20;
-                    tracing::info!(
-                        supported = true,
-                        way = "NVAPI CVV",
-                        cvv_mib = mib,
-                        "card memory the CPU maps"
-                    );
-                    crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
-                } else {
-                    let mib = total >> 20;
-                    tracing::info!(
-                        supported = false,
-                        cvv_mib = mib,
-                        "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
-                    );
-                    crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
-                    None
-                }
-            } else {
-                tracing::info!(supported = false, "card memory the CPU maps");
-                crate::nvapi::note_status("off or unavailable");
-                None
-            }
-        }))?;
+        let kind = self.mapped_kind()?;
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -18305,7 +18273,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+                MappedKind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -18313,7 +18281,7 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
-                Kind::Cvv => {
+                MappedKind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
                         Ok(heap) => {
@@ -18336,8 +18304,6 @@ impl Host {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 if let Some(heap) = &placed_heap {
                     // Keep the NVAPI CVV heap alive at least as long as its placed buffer.
-                    const CVV_HEAP_KEY: windows::core::GUID =
-                        windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
                 }
                 b.Map(0, None, Some(&mut data))
@@ -18361,6 +18327,105 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// [`Host::uav_buffer_in_heap`], with the heap in card memory the CPU
+    /// maps (write-combined: written, never read): the buffer's first byte
+    /// as the CPU sees it, beside the buffer and the heap. `None` where the
+    /// host has no such memory ([`Host::mapped_kind`]) or it could not be
+    /// had; the caller then makes the heap in plain card memory.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_mapped_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let kind = self.mapped_kind()?;
+        let bytes = lead.saturating_add(size).max(1);
+        let heap = match kind {
+            MappedKind::GpuUpload => {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: bytes,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                unsafe { self.device.CreateHeap(&desc, &mut heap) }.ok().and(heap)
+            }
+            MappedKind::Cvv => crate::nvapi::create_cpu_visible_heap(&self.device, bytes).ok(),
+        };
+        let Some(heap) = heap else {
+            tracing::warn!(size, "host buffers: no heap in card memory the CPU maps; plain card memory instead");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer in a CPU-visible heap, mapped whole for the run.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: a buffer in card memory the CPU maps did not map");
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
+    /// How the host gives card memory the CPU maps, if it does (asked once):
+    /// D3D12's `GPU_UPLOAD` heaps where advertised (any vendor, a large
+    /// BAR), else NVAPI's CPU-visible video memory on discrete NVIDIA cards
+    /// whose BAR1 exceeds 256 MiB (opt-in).
+    fn mapped_kind(&self) -> Option<MappedKind> {
+        static KIND: OnceLock<Option<MappedKind>> = OnceLock::new();
+        *KIND.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
+                Some(MappedKind::GpuUpload)
+            } else if self.is_discrete_nvidia()
+                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
+            {
+                if crate::nvapi::has_expanded_bar(total) {
+                    let mib = total >> 20;
+                    tracing::info!(
+                        supported = true,
+                        way = "NVAPI CVV",
+                        cvv_mib = mib,
+                        "card memory the CPU maps"
+                    );
+                    crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
+                    Some(MappedKind::Cvv)
+                } else {
+                    let mib = total >> 20;
+                    tracing::info!(
+                        supported = false,
+                        cvv_mib = mib,
+                        "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
+                    );
+                    crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
+                    None
+                }
+            } else {
+                tracing::info!(supported = false, "card memory the CPU maps");
+                crate::nvapi::note_status("off or unavailable");
+                None
+            }
+        })
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect

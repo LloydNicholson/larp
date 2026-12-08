@@ -2275,9 +2275,24 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<crate::heapfeed::Direct>)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // In card memory the CPU maps where the host has it, so the feed
+        // writes it with no copies (`crate::heapfeed::Direct`); else in plain
+        // card memory, fed through the copy queue.
+        let mapped = if fed_direct_allowed() {
+            host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        } else {
+            None
+        };
+        let (buffer, heap, direct) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, crate::heapfeed::Direct::new(data)),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2286,7 +2301,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, direct))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -4928,6 +4943,20 @@ fn lost(copy: Arc<Shadow>) {
     drop(copy);
 }
 
+/// Whether the fed heap may lie in card memory the CPU maps and be written
+/// there with no copies (`crate::heapfeed::Direct`): yes unless
+/// `LARP_FED_DIRECT=0`, a way back to the copy queue while the direct path
+/// soaks on more cards; to be removed once it has.
+fn fed_direct_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fed_direct_from(std::env::var("LARP_FED_DIRECT").ok().as_deref()))
+}
+
+/// [`fed_direct_allowed`] for the variable's value.
+fn fed_direct_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 /// The fed heap's copy for the title buffer `[start, start + len)` of the
 /// graphics heap, made and filled if it is not yet (`crate::heapfeed`
 /// [`fill`](crate::heapfeed::fill)) as the copy of the heap's title buffer
@@ -4950,9 +4979,12 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let (fed, direct) = match Shadow::fed_copy(from, to - from) {
+        Some((shadow, direct)) => (Some(Arc::new(shadow)), direct),
+        None => (None, None),
+    };
     if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+        && crate::heapfeed::fill(fed, direct)
     {
         return Some(fed.clone());
     }
@@ -5248,6 +5280,15 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fed_direct_is_on_unless_set_to_zero() {
+        assert!(fed_direct_from(None));
+        assert!(fed_direct_from(Some("1")));
+        assert!(fed_direct_from(Some("")));
+        assert!(!fed_direct_from(Some("0")));
+        assert!(!fed_direct_from(Some(" 0 ")));
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

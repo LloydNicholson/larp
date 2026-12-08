@@ -477,6 +477,53 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
     writes.drain(..first_unflushed);
 }
 
+/// The fed heap's card buffer mapped for the CPU (write-combined card
+/// memory: `GPU_UPLOAD`, or NVAPI's CPU-visible video memory), mapped for
+/// the run. Written under the feed's lock only, never read.
+///
+/// The way a console engine feeds the GPU what the CPU writes each frame:
+/// the CPU writes where the GPU reads, so there is no copy to send and no
+/// queue to wait for. Through the copy queue a frame's some 22 MB in some
+/// 2200 copies made the graphics queue wait for the copy queue at seven of
+/// its nine submissions a frame (1.6 ms a frame on a 6 GB card).
+#[derive(Clone, Copy)]
+pub(crate) struct Direct(*mut u8);
+
+// SAFETY: the mapping lives for the run (the fed heap is never let go) and
+// is written only under the feed's lock.
+unsafe impl Send for Direct {}
+
+impl Direct {
+    /// `base`, the mapped first byte of the fed heap's card buffer; `None`
+    /// for null (the buffer is not in card memory the CPU maps).
+    pub(crate) fn new(base: *mut u8) -> Option<Direct> {
+        (!base.is_null()).then_some(Direct(base))
+    }
+}
+
+/// Title bytes `[from, to)` of the heap that begins at `start` into the
+/// mapped card buffer at `base`, then a store fence: write-combined stores
+/// are seen by the card's work submitted after they leave the CPU's
+/// buffers, and the fence makes them leave before any later submission.
+fn write_direct(base: Direct, start: usize, from: usize, to: usize) {
+    // SAFETY: `[from - start, to - start)` lies in the mapped buffer, which
+    // spans the heap's range.
+    take(from, unsafe { base.0.add(from - start) }, to - from);
+    store_fence();
+}
+
+/// Writes to write-combined memory before this leave the CPU's buffers
+/// before any store after it.
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// What the feed holds, under one lock: an announcement takes its bytes and
 /// queues its copy under it, so the copies are queued in the order the
 /// bytes were taken, whatever threads announce.
@@ -488,6 +535,10 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The card buffer's first byte as the CPU maps it, where it lies in
+    /// card memory the CPU maps ([`Direct`]): announcements write it there
+    /// and nothing goes through the copy queue. Set with the first fill.
+    direct: Option<Direct>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -514,6 +565,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -572,6 +624,16 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// The bytes of the copies queued since they last went to the copy queue.
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes written straight into the mapped card buffer ([`Direct`])
+/// since [`direct_bytes`] last took them.
+static DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes announcements wrote straight into the mapped card buffer since
+/// the last call (for the copy queue's line).
+pub(crate) fn direct_bytes() -> u64 {
+    DIRECT_BYTES.swap(0, Ordering::Relaxed)
+}
 
 /// Queued bytes from which an announcement sends them to the copy queue
 /// at once, ahead of the next submission (`crate::host::heap_early`). The
@@ -811,6 +873,22 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if let Some(base) = self.direct {
+            // With the check: taken into the model, and from there into the
+            // card buffer (write-combined: not read back).
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: as `write_direct`'s, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), base.0.add(from - start), to - from) };
+                store_fence();
+                return Ok(());
+            }
+            write_direct(base, start, from, to);
+            DIRECT_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+            return Ok(());
+        }
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
@@ -890,7 +968,7 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, direct: Option<Direct>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -905,7 +983,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.direct = direct;
         if let Err(want) = feed.queue(start, start, end, &mut made) {
+            feed.direct = None;
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -939,7 +1019,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements {}; nothing compared, nothing fetched back, no guards",
+            if direct.is_some() {
+                "written straight into it (card memory the CPU maps), with no copies"
+            } else {
+                "through the copy queue"
+            }
         );
         return true;
     }
@@ -2717,6 +2802,23 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn direct_writes_land_at_the_range_offset_and_nowhere_else() {
+        // Title memory: a heap of 64 bytes at `title`; the "card buffer" a
+        // plain buffer standing in for the mapped one.
+        let title: Vec<u8> = (0..64u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card = vec![0xEEu8; 64];
+        let base = Direct::new(card.as_mut_ptr()).expect("not null");
+        write_direct(base, start, start + 8, start + 20);
+        write_direct(base, start, start + 60, start + 64);
+        for (i, &b) in card.iter().enumerate() {
+            let wanted = if (8..20).contains(&i) || (60..64).contains(&i) { i as u8 } else { 0xEE };
+            assert_eq!(b, wanted, "byte {i}");
+        }
+        assert!(Direct::new(std::ptr::null_mut()).is_none());
     }
 
     #[test]
