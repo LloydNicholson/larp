@@ -471,6 +471,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        in_no_pool_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),

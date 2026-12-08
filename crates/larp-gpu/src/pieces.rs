@@ -1283,7 +1283,7 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    pub(super) const COPY_WAITS: usize = 54;
+    // 54: the copy queue's waits for tile mappings, which it no longer has.
     pub(super) const RECTS_GONE: usize = 55;
     pub(super) const COUNTS: usize = 56;
 }
@@ -1299,11 +1299,6 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
-/// The copy queue was told to wait for tile mappings of the pieces'
-/// buffers before a submission's copies (`Host::copies_behind_tiles`).
-pub(crate) fn copies_waited() {
-    add(COPY_WAITS, 1);
-}
 
 /// The rectangle expansion found a piece's system copy gone at submission
 /// (`crate::draw`): its vertices were zeroed.
@@ -1543,7 +1538,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1553,7 +1548,6 @@ pub(crate) fn report(frames: f64) {
         n.mapped,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
-        per(COPY_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),

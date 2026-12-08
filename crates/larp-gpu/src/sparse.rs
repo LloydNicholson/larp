@@ -45,12 +45,10 @@
 //! later, behind the mapping in the graphics queue's order or by the compute queue's wait for
 //! the sends.
 //!
-//! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
+//! The pieces' buffers ([`Class::Geometry`]) are written on the graphics queue (a piece's bytes
+//! going up, `Host::pieces_up`), right behind the send that maps their chunks: a copy into a
+//! piece runs with the piece's chunks mapped, and no queue waits for another for it. An
+//! unmapping needs no wait for them either: a chunk is
 //! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
 //! the unmapping on the same queue. A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
@@ -543,8 +541,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     let now = crate::host::now_us();
     let idle_for = idle_us(crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -557,7 +553,6 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -608,9 +603,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
-        host.geometry_tiles_sent();
-    }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
@@ -625,9 +617,9 @@ pub(crate) fn send(host: &crate::host::Host) {
 // piece of a fuller heap and the chunk mapped there, on the graphics queue
 // behind every copy-queue write and compute flight sent so far, as an
 // unmapping goes ([`Host::tiles_send`]): a write sent before the move is in
-// the bytes copied, one sent after it lands in the new piece (the copy
-// queue goes behind the move's fence, `Host::geometry_tiles_sent`, compute
-// submissions behind the send). The copy goes into a scratch reserved
+// the bytes copied, one sent after it lands in the new piece (the pieces'
+// bytes go up on the graphics queue behind it, compute submissions go
+// behind the send). The copy goes into a scratch reserved
 // buffer mapped to the new pieces for it, and unmapped behind it. The old
 // piece goes back once the submission has finished. Structures' chunks do
 // not move ("mapping a tile into or out of an acceleration structure

@@ -4108,6 +4108,11 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                // Enough waits: to the copy queue now, ahead of the next
+                // submission (`crate::host::heap_early`).
+                if OWNED_BYTES.load(Ordering::Relaxed) >= crate::heapfeed::EARLY_BYTES {
+                    crate::host::heap_early();
+                }
                 return;
             }
             Err(want) => {
@@ -4198,8 +4203,39 @@ fn owned_upload_held(
             }
         }
     }
+    if shadow.readback.is_none() {
+        OWNED_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of the uploads waiting that go up on the copy queue (no
+/// readback object's), since they were last taken.
+static OWNED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Of the uploads waiting, those that go up on the copy queue (no readback
+/// object's, which go on the graphics queue), in the order they were made,
+/// taken by submission `number` ahead of it (`crate::host::heap_early`);
+/// the rest wait for it. Their copies write none of what the rest write:
+/// each copy is a taken buffer's or buffer object's, or a readback
+/// object's.
+pub(crate) fn owned_sends_up(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    OWNED_BYTES.store(0, Ordering::Relaxed);
+    if s.sends.is_empty() {
+        return Vec::new();
+    }
+    let (up, rest): (Vec<OwnedSend>, Vec<OwnedSend>) =
+        std::mem::take(&mut s.sends).into_iter().partition(|send| send.copy.readback.is_none());
+    s.sends = rest;
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+    }
+    for send in &up {
+        s.staging.taken(send.arena, number);
+    }
+    up
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4216,6 +4252,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
+    OWNED_BYTES.store(0, Ordering::Relaxed);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
