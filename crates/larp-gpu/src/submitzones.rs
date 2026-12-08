@@ -103,6 +103,23 @@ static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
 /// Submissions timed since the last line.
 static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
+/// Parts of the title's present timed with `LARP_CARD_TIMES` ([`present_part`]).
+pub(crate) const PRESENT_RELEASE: usize = 0;
+pub(crate) const PRESENT_HOST: usize = 1;
+pub(crate) const PRESENT_SWAP: usize = 2;
+const PRESENT_PARTS: usize = 3;
+
+/// Microseconds in each part of the title's present since the last line.
+static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
+
+/// With `LARP_CARD_TIMES`: part `part` of the title's present took the time
+/// since `since`.
+pub(crate) fn present_part(part: usize, since: std::time::Instant) {
+    if crate::cardzones::times() && part < PRESENT_PARTS {
+        PRESENT_US[part].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 /// The stage this thread was timed in ends now; `next`, if any, begins.
 fn time_to(next: Option<Place>) {
     if !crate::cardzones::times() {
@@ -162,6 +179,15 @@ pub(crate) fn report(frames: f64) {
         total as f64 / 1e3 / frames,
         count as f64 / frames,
         parts.join(", ")
+    );
+    let p: [f64; PRESENT_PARTS] =
+        std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    tracing::info!(
+        "the title's present by part (LARP_CARD_TIMES), ms per frame: what queues held, run {:.2}; the host's \
+         present {:.2}, of it in the swap chain's Present calls {:.2}",
+        p[PRESENT_RELEASE],
+        p[PRESENT_HOST],
+        p[PRESENT_SWAP]
     );
 }
 
