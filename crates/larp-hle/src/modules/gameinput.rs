@@ -854,6 +854,10 @@ struct State {
     mouse_presses: u32,
     /// Keys were held at the last poll.
     keys_held: bool,
+    /// The host slots with a pad at the last poll, and those kept connected
+    /// at rest for the drop-out pause's Menu press.
+    had_pads: [bool; PADS],
+    kept: Option<[bool; PADS]>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -913,6 +917,8 @@ impl Hub {
                 drop_pause: Default::default(),
                 mouse_presses: mouse::mouse_presses(),
                 keys_held: false,
+                had_pads: [false; PADS],
+                kept: None,
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1060,6 +1066,15 @@ impl State {
         };
         self.keys_held = keys_held;
         let dropped = self.drop_pause.poll(seen, now, crate::mousehook::title_menus);
+        let had_pads = std::mem::replace(&mut self.had_pads, pads.map(|p| p.is_some()));
+        self.kept = dropped.keep.then(|| self.kept.unwrap_or(had_pads));
+        if let Some(kept) = self.kept {
+            for (pad, kept) in pads.iter_mut().zip(kept) {
+                if kept && pad.is_none() {
+                    *pad = Some(PadState::default());
+                }
+            }
+        }
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
