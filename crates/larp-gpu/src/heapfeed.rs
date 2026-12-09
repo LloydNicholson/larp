@@ -486,6 +486,10 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// queue to wait for. Through the copy queue a frame's some 22 MB in some
 /// 2200 copies made the graphics queue wait for the copy queue at seven of
 /// its nine submissions a frame (1.6 ms a frame on a 6 GB card).
+///
+/// Buffer objects' and taken buffers' copies use it too (`crate::shadow`'s
+/// `owned_upload`): each upload writes the copy's bytes where the card
+/// reads them.
 #[derive(Clone, Copy)]
 pub(crate) struct Direct(*mut u8);
 
@@ -498,6 +502,20 @@ impl Direct {
     /// for null (the buffer is not in card memory the CPU maps).
     pub(crate) fn new(base: *mut u8) -> Option<Direct> {
         (!base.is_null()).then_some(Direct(base))
+    }
+
+    /// The mapped first byte.
+    pub(crate) fn ptr(self) -> *mut u8 {
+        self.0
+    }
+}
+
+// SAFETY: as `Send`'s; the pointer itself is only copied between threads.
+unsafe impl Sync for Direct {}
+
+impl std::fmt::Debug for Direct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Direct({:p})", self.0)
     }
 }
 
@@ -514,7 +532,7 @@ fn write_direct(base: Direct, start: usize, from: usize, to: usize) {
 
 /// Writes to write-combined memory before this leave the CPU's buffers
 /// before any store after it.
-fn store_fence() {
+pub(crate) fn store_fence() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE is part of x86-64.
     unsafe {

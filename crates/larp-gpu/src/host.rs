@@ -1042,7 +1042,8 @@ pub(crate) fn copy_line(frames: f64) {
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let direct = crate::heapfeed::direct_bytes();
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && direct == 0 {
+    let [objects_direct, taken_direct] = crate::shadow::direct_uploads();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && direct == 0 && objects_direct == 0 && taken_direct == 0 {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1060,7 +1061,7 @@ pub(crate) fn copy_line(frames: f64) {
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; the fed heap's \
          copies sent early, before a submission, {:.1} times; the fed heap written straight into card memory \
-         the CPU maps, with no copy, {:.2} MB",
+         the CPU maps, with no copy, {:.2} MB, buffer objects so {:.2} MB, taken buffers so {:.2} MB",
         h.0,
         h.1,
         o.0,
@@ -1075,6 +1076,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[1]),
         n(EARLY_SENDS.swap(0, Ordering::Relaxed)),
         mb(direct),
+        mb(objects_direct),
+        mb(taken_direct),
     );
 }
 
