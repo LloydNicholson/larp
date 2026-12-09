@@ -287,10 +287,13 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// heaps of `block` bytes, `taken` of them in pieces. A heap's worth of free
 /// space is the allocator's own slack (it keeps one empty heap); past
 /// [`COMPACT_SLACK_BLOCKS`] heaps' worth and a quarter of the heaps, the
-/// free space is stranded in heaps that hold a few textures each.
-pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64) -> bool {
+/// free space is stranded in heaps that hold a few textures each. With the
+/// card past its target (`card_over`) the quarter is not waited for: the
+/// streaming pressure thins textures then, and on a 6 GB card in a drive
+/// 31 heaps held 182 MB free (18%) while it did.
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && free * 4 >= heaps
+    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
 }
 
 /// [`compaction_wanted`]'s free space, in heaps.
@@ -304,15 +307,27 @@ mod tests {
     fn compaction_waits_for_stranded_space() {
         const B: u64 = 32 << 20;
         // Full heaps, or one heap's worth free: nothing to gain.
-        assert!(!compaction_wanted(20 * B, 20 * B, B));
-        assert!(!compaction_wanted(20 * B, 19 * B, B));
+        assert!(!compaction_wanted(20 * B, 20 * B, B, false));
+        assert!(!compaction_wanted(20 * B, 19 * B, B, false));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
-        assert!(compaction_wanted(37 * B, 16 * B, B));
+        assert!(compaction_wanted(37 * B, 16 * B, B, false));
         // Three heaps free of forty: under a quarter.
-        assert!(!compaction_wanted(40 * B, 37 * B, B));
+        assert!(!compaction_wanted(40 * B, 37 * B, B, false));
         // No heaps, or an allocator not made.
-        assert!(!compaction_wanted(0, 0, B));
-        assert!(!compaction_wanted(10 * B, 0, 0));
+        assert!(!compaction_wanted(0, 0, B, false));
+        assert!(!compaction_wanted(10 * B, 0, 0, false));
+    }
+
+    #[test]
+    fn past_the_cards_target_the_slack_alone_decides() {
+        const B: u64 = 32 << 20;
+        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
+        let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
+        assert!(!compaction_wanted(heaps, taken, B, false));
+        assert!(compaction_wanted(heaps, taken, B, true));
+        // The allocator's own slack is never moved for.
+        assert!(!compaction_wanted(40 * B, 38 * B, B, true));
+        assert!(!compaction_wanted(10 * B, 0, 0, true));
     }
 
     #[test]
