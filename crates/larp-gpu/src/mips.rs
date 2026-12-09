@@ -1385,6 +1385,12 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // The host texture is made here, on the storage worker that
+        // detiled it, and not by the submission that sends its upload
+        // (`Host::mips_send`): making placed textures there, a heap now and
+        // then among them, took that thread up to 16 ms a frame while the
+        // title streamed (a 6 GB card near its budget).
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
