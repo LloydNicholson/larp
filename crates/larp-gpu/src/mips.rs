@@ -545,6 +545,21 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The textures the first `most` of what waits name, left waiting: for the
+/// recorder to make before it takes them (`crate::host` `mip_recorder`).
+pub(crate) fn peek_textures(most: usize) -> Vec<Arc<Hosted>> {
+    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut textures = Vec::new();
+    for op in queued.iter().take(most) {
+        match op {
+            Op::Upload { into, .. } => textures.push(into.clone()),
+            Op::Copy { from, into, .. } => textures.extend([from.clone(), into.clone()]),
+            Op::Shows { hosted, .. } => textures.push(hosted.clone()),
+        }
+    }
+    textures
+}
+
 /// The first `most` of what waits, in order: the rest stays for the next
 /// take.
 pub(crate) fn take_some(most: usize) -> Vec<Op> {

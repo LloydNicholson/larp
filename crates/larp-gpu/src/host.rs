@@ -560,6 +560,10 @@ unsafe impl Send for MipBatch {}
 
 /// The batch open for the mip handles' ops, if any.
 static MIP_BATCH: Mutex<Option<MipBatch>> = Mutex::new(None);
+/// The submission waits for [`MIP_BATCH`]: the recorder lets it go and
+/// does not take it again until told of more ops (its lock is not fair, and
+/// the recorder took it turn after turn while the title streamed).
+static MIP_BATCH_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn lock_mip_batch() -> std::sync::MutexGuard<'static, Option<MipBatch>> {
     MIP_BATCH.lock().unwrap_or_else(|e| e.into_inner())
@@ -746,6 +750,15 @@ fn mip_recorder() {
         }
         let Some(host) = host() else { continue };
         loop {
+            if MIP_BATCH_WANTED.load(Ordering::Relaxed) {
+                break;
+            }
+            // The textures of the ops it takes next made first, under no
+            // lock (~70 us a placed texture): the submission waits at most
+            // for their recording.
+            for hosted in crate::mips::peek_textures(MIP_OPS_A_TURN) {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let mut open = lock_mip_batch();
             let ops = crate::mips::take_some(MIP_OPS_A_TURN);
             if ops.is_empty() {
@@ -9427,8 +9440,10 @@ impl Host {
         // The batch the recorder has open, with what it has not taken yet
         // recorded here: under the batch's lock to the end, so the recorder
         // opens the next one once these textures are drained.
-        let mut open = lock_mip_batch();
         let part = std::time::Instant::now();
+        MIP_BATCH_WANTED.store(true, Ordering::Relaxed);
+        let mut open = lock_mip_batch();
+        MIP_BATCH_WANTED.store(false, Ordering::Relaxed);
         let rest = crate::mips::take();
         if rest.is_empty() && open.as_ref().is_none_or(|b| b.ops.is_empty()) {
             return;
