@@ -9017,6 +9017,19 @@ impl Host {
                     let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
                         continue;
                     };
+                    if f == i {
+                        // Structurally unreachable from `crate::mips::complete` (which always
+                        // allocates a fresh `Arc<Hosted>` for non-`found` changes); whole-resource
+                        // state transitions cannot legally represent a simultaneous source/dest
+                        // self-copy, so refuse it rather than emit an invalid D3D12 transition.
+                        static SAID_SELF_COPY: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !SAID_SELF_COPY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::error!("mips_send: skipping invalid same-resource Op::Copy (said once)");
+                        }
+                        debug_assert_ne!(f, i, "mips_send: Op::Copy from and into must be distinct Hosted textures");
+                        continue;
+                    }
                     steps.push(MipsStep::Copy { from: f, into: i });
                     step_ops.push(op_idx);
                 }
@@ -20019,11 +20032,12 @@ impl MipsWaveSlot {
 /// texture changes role within a wave (`COPY_DEST <-> COPY_SOURCE`). Mutates `states`
 /// in place to the final state of every resource after the last wave.
 ///
-/// For `MipsStep::Copy { from, into }` where `from == into` (structurally unreachable
-/// from `crate::mips::complete`, where `open_change` always creates a distinct
-/// `Arc<Hosted>` for non-`found` changes and `found` changes emit no `Op::Copy`), the
-/// step is isolated on its own wave boundary rather than dropped, matching the exact
-/// transition sequence of the unbatched loop.
+/// Because this state model tracks whole-resource transitions (not per-subresource),
+/// a `MipsStep::Copy { from, into }` with `from == into` cannot legally transition a
+/// single resource into both `COPY_SOURCE` and `COPY_DEST` simultaneously and is
+/// skipped without emitting transitions or copy steps (`Host::mips_send` also guards
+/// against this before building `steps`; `crate::mips::complete` structurally emits
+/// distinct `Arc<Hosted>` endpoints).
 fn emit_mips_waves(
     states: &mut [D3D12_RESOURCE_STATES],
     steps: &[MipsStep],
@@ -20059,19 +20073,6 @@ fn emit_mips_waves(
             }
             MipsStep::Copy { from, into } => {
                 if from == into {
-                    if !wave_steps.is_empty() {
-                        on_wave(&barriers, &wave_steps);
-                        barriers.clear();
-                        wave_steps.clear();
-                        wave_gen += 1;
-                    }
-                    move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
-                    wave_steps.push(step_idx);
-                    on_wave(&barriers, &wave_steps);
-                    barriers.clear();
-                    wave_steps.clear();
-                    wave_gen += 1;
                     continue;
                 }
                 if slots[from].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE)
@@ -20181,7 +20182,7 @@ mod mips_send_wave_tests {
     }
 
     #[test]
-    fn aliased_same_resource_copy_is_isolated_not_dropped() {
+    fn aliased_same_resource_copy_is_skipped_without_self_transition() {
         let srv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
         let dst = D3D12_RESOURCE_STATE_COPY_DEST;
         let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -20193,10 +20194,12 @@ mod mips_send_wave_tests {
                 MipsStep::Copy { from: 1, into: 0 },
             ],
         );
-        assert_eq!(waves.len(), 3);
+        // Step 1 (`from == into`) must never emit a self-copy or COPY_SOURCE->COPY_DEST
+        // sequence on resource 0; step 0 (Upload 1) and step 2 (Copy 1 -> 0) still run
+        // across two ordered waves with valid transitions.
+        assert_eq!(waves.len(), 2);
         assert_eq!(waves[0], (vec![], vec![0]));
-        assert_eq!(waves[1], (vec![(0, srv, src), (0, src, dst)], vec![1]));
-        assert_eq!(waves[2], (vec![(1, dst, src)], vec![2]));
+        assert_eq!(waves[1], (vec![(1, dst, src), (0, srv, dst)], vec![2]));
         assert_eq!(final_states, vec![dst, src]);
     }
 }
