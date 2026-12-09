@@ -664,6 +664,11 @@ struct MipSeen {
 /// thread, which the recorder now spends while the title makes its frame.
 struct MipBatch {
     list: Small,
+    /// Lists of the batch the recorder closed, in order, ahead of `list`
+    /// ([`MIP_SEGMENT_COPIES`]).
+    segments: Vec<Small>,
+    /// The copies recorded into `list`.
+    in_list: usize,
     /// The list has the card's times' marks: opened by the submission's
     /// thread (`crate::cardzones` keeps a thread's own lists' marks).
     marked: bool,
@@ -698,7 +703,36 @@ impl MipBatch {
         if marked {
             crate::cardzones::layer(&list.1, true, "layer: mip handles' copies");
         }
-        Some(MipBatch { list, marked, seen: Vec::new(), shows: Vec::new(), buffers: Vec::new(), ops: Vec::new(), copies: 0 })
+        Some(MipBatch {
+            list,
+            segments: Vec::new(),
+            in_list: 0,
+            marked,
+            seen: Vec::new(),
+            shows: Vec::new(),
+            buffers: Vec::new(),
+            ops: Vec::new(),
+            copies: 0,
+        })
+    }
+
+    /// Closes the list on the recorder's thread once it holds
+    /// [`MIP_SEGMENT_COPIES`] copies, and records on into a new one. The
+    /// states the batch tracks hold across its lists, which the queue runs
+    /// in order. False: no new list could be had (the batch records on
+    /// into the one it has).
+    fn segment(&mut self, host: &Host) -> bool {
+        if !segment_due(self.marked, self.in_list) {
+            return true;
+        }
+        let Some(next) = host.small_list() else { return false };
+        // SAFETY: the batch's open list, recorded under its lock.
+        if unsafe { self.list.1.Close() }.is_err() {
+            fail(format_args!("a list of the mip handles' copies could not be closed"));
+        }
+        self.segments.push(std::mem::replace(&mut self.list, next));
+        self.in_list = 0;
+        true
     }
 
     /// The index of `hosted` in the batch's textures, named now if it was
@@ -764,6 +798,7 @@ impl MipBatch {
                         }
                     }
                     self.copies += copies.len();
+                    self.in_list += copies.len();
                 }
                 Op::Copy { from, into, subresources } => {
                     let (Some(f), Some(i)) = (self.find(from), self.find(into)) else { continue };
@@ -787,6 +822,7 @@ impl MipBatch {
                         }
                     }
                     self.copies += subresources.len();
+                    self.in_list += subresources.len();
                     crate::submitzones::MIPS_CARD_COPIES.fetch_add(subresources.len() as u64, Ordering::Relaxed);
                 }
                 Op::Shows { handle, hosted } => {
@@ -824,6 +860,21 @@ impl MipBatch {
     }
 }
 
+/// Whether the recorder closes a batch's list holding `in_list` copies: not
+/// one the submission's thread opened (`marked`: its card times' marks end
+/// in it).
+fn segment_due(marked: bool, in_list: usize) -> bool {
+    !marked && in_list >= MIP_SEGMENT_COPIES
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_recorders_list_full_of_copies_is_closed_early() {
+    assert!(!segment_due(false, MIP_SEGMENT_COPIES - 1));
+    assert!(segment_due(false, MIP_SEGMENT_COPIES));
+    assert!(!segment_due(true, MIP_SEGMENT_COPIES * 4));
+}
+
 /// Whether a texture a batch found not drained (`found_ready` false), and
 /// drained now (`ready_now`), is moved back to the copy-destination state
 /// ahead of the batch's list.
@@ -846,6 +897,12 @@ static MIP_QUEUED_TOLD: std::sync::Condvar = std::sync::Condvar::new();
 /// The most ops the recorder takes at once: the submission waits at most
 /// for their recording for the batch's lock.
 const MIP_OPS_A_TURN: usize = 8;
+
+/// The copies after which the recorder closes the batch's list and opens
+/// another ([`MipBatch::segment`]). The submission closed one list of
+/// 1500-2300 copies a frame while the title streamed, 1.3 ms a frame of its
+/// thread with the execute; the recorder closes all but the last part.
+const MIP_SEGMENT_COPIES: usize = 256;
 
 /// `crate::mips` queued ops: the recorder takes them ([`mip_recorder`]).
 /// Where the thread could not be started (`crate::workers`), the ops stay
@@ -896,6 +953,7 @@ fn mip_recorder() {
             }
             if let Some(batch) = open.as_mut() {
                 batch.record(ops);
+                batch.segment(host);
             }
         }
     }
@@ -9584,8 +9642,9 @@ impl Host {
         batch.close_barriers();
         crate::submitzones::MIPS_COPIES.fetch_add(batch.copies as u64, Ordering::Relaxed);
         texture_part(TEXTURE_MIPS_PLAN, part);
-        let MipBatch { list: (lease, list), seen, shows, buffers, ops, marked: batch_marked, .. } = batch;
-        let mut lists = Vec::with_capacity(2);
+        let MipBatch { list: (lease, list), segments, seen, shows, buffers, ops, marked: batch_marked, .. } = batch;
+        let closed_ahead = segments.len();
+        let mut lists = Vec::with_capacity(2 + closed_ahead);
         if !fixes.is_empty()
             && let Some((fix_lease, fix_list)) = self.small_list()
         {
@@ -9593,6 +9652,9 @@ impl Host {
             unsafe { fix_list.ResourceBarrier(&fixes) };
             lists.push((fix_lease, fix_list));
         }
+        // (Closed by the recorder: not closed again below.)
+        let first_closed = lists.len();
+        lists.extend(segments);
         lists.push((lease, list));
         let execute = std::time::Instant::now();
         // SAFETY: the lists are open and recorded by this thread now; the
@@ -9603,8 +9665,10 @@ impl Host {
             }
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 let mut closed = Vec::with_capacity(lists.len());
-                for (_, list) in &lists {
-                    list.Close()?;
+                for (i, (_, list)) in lists.iter().enumerate() {
+                    if !(first_closed..first_closed + closed_ahead).contains(&i) {
+                        list.Close()?;
+                    }
                     closed.push(Some(list.cast::<ID3D12CommandList>()?));
                 }
                 self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&closed);
