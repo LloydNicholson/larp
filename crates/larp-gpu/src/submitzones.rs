@@ -179,6 +179,8 @@ const TEXTURE_PARTS: usize = 11;
 
 /// The mip handles' copies recorded since the last line (`Host::mips_send`).
 pub(crate) static MIPS_COPIES: AtomicU64 = AtomicU64::new(0);
+/// The host textures the mip handles' list made, not made before it.
+pub(crate) static MIPS_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds in each part of `texture_send` since the last line.
 static TEXTURE_US: [AtomicU64; TEXTURE_PARTS] = [const { AtomicU64::new(0) }; TEXTURE_PARTS];
@@ -259,7 +261,7 @@ pub(crate) fn report(frames: f64) {
         std::array::from_fn(|i| TEXTURE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     tracing::info!(
         "texture_send by part (LARP_CARD_TIMES), ms per frame: the mip handles' copies {:.2} (of it the store's \
-         look and the heaps' compaction {:.2}, {:.1} textures moved a frame; the sends ahead {:.2}, recording {:.2} (working out its commands {:.2}, its close and execute {:.2}, {:.0} copies a frame), \
+         look and the heaps' compaction {:.2}, {:.1} textures moved a frame; the sends ahead {:.2}, recording {:.2} (working out its commands {:.2} with {:.1} host textures made, its close and execute {:.2}, {:.0} copies a frame), \
          letting go {:.2}, slots made again {:.2}), the texture events' drain {:.2}, slots made again that were due {:.2}, slots of released textures made null {:.2}",
         t[TEXTURE_MIPS],
         t[TEXTURE_LOOK],
@@ -267,6 +269,7 @@ pub(crate) fn report(frames: f64) {
         t[TEXTURE_MIPS_AHEAD],
         t[TEXTURE_MIPS_RECORD],
         t[TEXTURE_MIPS_PLAN],
+        MIPS_MADE.swap(0, Ordering::Relaxed) as f64 / frames,
         t[TEXTURE_MIPS_EXECUTE],
         MIPS_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
         t[TEXTURE_MIPS_DROP],

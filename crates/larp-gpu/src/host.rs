@@ -8992,6 +8992,69 @@ impl Host {
         texture_part(TEXTURE_LINGERED, part);
     }
 
+    /// Records `commands` into `first` and, where they hold many copies
+    /// ([`mip_list_shares`]), into more lists for the sends ahead of a
+    /// submission at once, each a run of them in order and each named
+    /// `layer` for the card's times; closes every list and sends them in
+    /// order in one `ExecuteCommandLists` on the graphics queue (timed as
+    /// `texture_send`'s part `execute_part`). The lists, for
+    /// [`keep_small`], whether or not they were sent.
+    fn send_shared(
+        &self,
+        first: Small,
+        commands: &[MipCommand],
+        copies: usize,
+        layer: &'static str,
+        execute_part: Option<usize>,
+    ) -> (windows::core::Result<()>, Vec<Small>) {
+        let shares = mip_list_shares(copies, std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let mut lists = vec![first];
+        while lists.len() < shares {
+            let Some(more) = self.small_list() else { break };
+            crate::cardzones::layer(&more.1, true, layer);
+            lists.push(more);
+        }
+        let chunks = split_mip_commands(commands, lists.len());
+        // SAFETY: each list is open on an allocator of its own (no other
+        // list records on it) and recorded by one thread alone; the
+        // commands name live objects (the caller's); the lists' last
+        // submissions finished.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                let shared = SharedMipCommands(commands);
+                std::thread::scope(|scope| {
+                    let mut chunks_iter = chunks.iter().zip(&lists);
+                    let first = chunks_iter.next();
+                    for (range, (_, list)) in chunks_iter {
+                        let (range, list, shared) = (range.clone(), SharedList(list.clone()), &shared);
+                        scope.spawn(move || record_mip_commands(&list.0, &shared.0[range]));
+                    }
+                    if let Some((range, (_, list))) = first {
+                        record_mip_commands(list, &commands[range.clone()]);
+                    }
+                });
+                for (_, list) in &lists {
+                    crate::cardzones::layer_close(list);
+                }
+                let execute = std::time::Instant::now();
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let mut closed = Vec::with_capacity(lists.len());
+                    for (_, list) in &lists {
+                        list.Close()?;
+                        closed.push(Some(list.cast::<ID3D12CommandList>()?));
+                    }
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&closed);
+                    Ok(())
+                })?;
+                if let Some(part) = execute_part {
+                    crate::submitzones::texture_part(part, execute);
+                }
+                Ok(())
+            })()
+        };
+        (sent, lists)
+    }
+
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
         // Slots showing a texture whose memory was released keep it for
@@ -9028,50 +9091,50 @@ impl Host {
                 .collect();
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
-            // SAFETY: the list's last submission finished; live textures and
-            // upload buffers (retired below, held by the drain until then),
-            // footprints inside them.
-            let sent = unsafe {
-                (|| -> windows::core::Result<()> {
-                    if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
+            let mut commands = Vec::new();
+            if !to_copy.is_empty() {
+                commands.push(MipCommand::Barriers(to_copy));
+            }
+            let mut copies_count = 0usize;
+            // SAFETY: live textures and upload buffers (retired below, held
+            // by the drain until then), footprints inside them; the
+            // locations name them without a reference of their own, and the
+            // drain outlives the recording.
+            unsafe {
+                for upload in &drained.uploads {
+                    let Some((buffer, copies)) = upload.copies() else { continue };
+                    let Some(texture) = upload.hosted.made() else { continue };
+                    for (subresource, footprint) in copies {
+                        copies_count += 1;
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        commands.push(MipCommand::Copy(to, from));
                     }
-                    for upload in &drained.uploads {
-                        let Some((buffer, copies)) = upload.copies() else { continue };
-                        let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                        }
-                    }
-                    if !to_read.is_empty() {
-                        list.ResourceBarrier(&to_read);
-                    }
-                    crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
-                })()
-            };
+                }
+            }
+            if !to_read.is_empty() {
+                commands.push(MipCommand::Barriers(to_read));
+            }
+            // More lists where there are many copies, recorded at once.
+            let (sent, lists) = self.send_shared((lease, list), &commands, copies_count, "layer: texture uploads", None);
+            drop(commands);
             if let Err(e) = sent {
                 fail(format_args!("the texture events' uploads could not be sent ({e})"));
             }
             for (h, _) in &textures {
                 h.set_sent(number);
             }
-            keep_small(number, (lease, list), Vec::new());
+            for small in lists {
+                keep_small(number, small, Vec::new());
+            }
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
@@ -9118,6 +9181,9 @@ impl Host {
         fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
+            }
+            if hosted.made().is_none() {
+                crate::submitzones::MIPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
@@ -9217,49 +9283,8 @@ impl Host {
         crate::submitzones::MIPS_COPIES.fetch_add(copies_count as u64, std::sync::atomic::Ordering::Relaxed);
         texture_part(crate::submitzones::TEXTURE_MIPS_PLAN, part);
         // More lists where there are many copies, recorded at once.
-        let shares = mip_list_shares(copies_count, std::thread::available_parallelism().map_or(1, |n| n.get()));
-        let mut lists = vec![(lease, list)];
-        while lists.len() < shares {
-            let Some(more) = self.small_list() else { break };
-            crate::cardzones::layer(&more.1, true, "layer: mip handles' copies");
-            lists.push(more);
-        }
-        let chunks = split_mip_commands(&commands, lists.len());
-        // SAFETY: each list is open on an allocator of its own (no other
-        // list records on it) and recorded by one thread alone; the
-        // commands name live objects (above); the lists' last submissions
-        // finished.
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                let shared = SharedMipCommands(&commands);
-                std::thread::scope(|scope| {
-                    let mut chunks_iter = chunks.iter().zip(&lists);
-                    let first = chunks_iter.next();
-                    for (range, (_, list)) in chunks_iter {
-                        let (range, list, shared) = (range.clone(), SharedList(list.clone()), &shared);
-                        scope.spawn(move || record_mip_commands(&list.0, &shared.0[range]));
-                    }
-                    if let Some((range, (_, list))) = first {
-                        record_mip_commands(list, &commands[range.clone()]);
-                    }
-                });
-                for (_, list) in &lists {
-                    crate::cardzones::layer_close(list);
-                }
-                let execute = std::time::Instant::now();
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    let mut closed = Vec::with_capacity(lists.len());
-                    for (_, list) in &lists {
-                        list.Close()?;
-                        closed.push(Some(list.cast::<ID3D12CommandList>()?));
-                    }
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&closed);
-                    Ok(())
-                })?;
-                texture_part(crate::submitzones::TEXTURE_MIPS_EXECUTE, execute);
-                Ok(())
-            })()
-        };
+        let (sent, lists) =
+            self.send_shared((lease, list), &commands, copies_count, "layer: mip handles' copies", Some(crate::submitzones::TEXTURE_MIPS_EXECUTE));
         texture_part(TEXTURE_MIPS_RECORD, part);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
