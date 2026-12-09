@@ -1918,12 +1918,38 @@ pub(crate) fn kept_bytes() -> u64 {
 }
 
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`), and the heaps' compaction ([`compact`]).
+/// (`Host::mips_send`), and every [`COMPACT_EVERY`] submissions the heaps'
+/// compaction ([`compact`]), told to its thread: its relocations made
+/// placed textures (~70 us each, up to [`COMPACT_MOST_TEXTURES`] a look) on
+/// the submission's thread, 0.5-1.5 ms of a frame the title streamed in.
+/// Its exchanges are queued as a storage worker's are ([`exchange`]).
 pub(crate) fn submission() {
-    with_mips(|m| {
-        m.store.trim();
-        compact(m);
+    with_mips(|m| m.store.trim());
+    if COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0 {
+        compact_soon();
+    }
+}
+
+static COMPACT_DUE: Mutex<bool> = Mutex::new(false);
+static COMPACT_TOLD: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A look of the compaction is due: its thread takes it.
+fn compact_soon() {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-mip-compaction".into()).spawn(|| loop {
+            {
+                let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
+                while !*due {
+                    due = COMPACT_TOLD.wait(due).unwrap_or_else(|e| e.into_inner());
+                }
+                *due = false;
+            }
+            compact_look();
+        });
     });
+    *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    COMPACT_TOLD.notify_one();
 }
 
 // ---------------------------------------------------------------------------
@@ -2000,78 +2026,23 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 }
 
 /// One look of the compaction (comment above), under the handles' lock.
-fn compact(m: &mut Mips) {
-    if COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY != 0 {
-        return;
-    }
-    let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
-        return;
-    };
-    // The heaps of one texture each are full: what is taken in the pools.
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    // Past the card's target, the streaming pressure thins textures
-    // (`crate::cardmem`): space stranded in the heaps is then worth moving
-    // for even where it is a small share of them.
-    let card_over = crate::cardmem::last_figures().is_some_and(|f| f.used > f.target());
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
-        return;
-    }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
-    if sparse.is_empty() || free == 0 {
-        return;
-    }
+/// A texture of a sparse heap the compaction moves: the handles showing it.
+struct Group {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+/// One look of the compaction: what to move found under the handles' lock,
+/// the textures it moves into placed in fuller heaps under none (a storage
+/// worker and the submission's look wait for that lock), and the moves made
+/// under it again where nothing changed meanwhile ([`movable`]).
+fn compact_look() {
     let Some(host) = crate::host::host() else { return };
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    // Kept textures there go first: nothing shows them.
-    let frame = crate::frame::current();
-    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
-    COMPACTED[2].fetch_add(dropped, Relaxed);
-    // The shown textures there, by texture: the handles showing each.
-    struct Group {
-        rank: usize,
-        hosted: Arc<Hosted>,
-        name: Option<Name>,
-        handles: Vec<u64>,
-    }
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else { continue };
-        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(at) = rank(hosted.heap()) else { continue };
-        let key = Arc::as_ptr(hosted);
-        let movable = r.changes.is_empty()
-            && hosted.settled()
-            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
-        if !movable {
-            blocked.insert(key);
-            continue;
-        }
-        let handle = handle_of(index as u32, slot.generation);
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle);
-    }
-    let mut order: Vec<Group> = groups
-        .into_iter()
-        .filter(|(key, g)| {
-            !blocked.contains(key)
-                && match g.name {
-                    // Every user of it shows it: no open change took it.
-                    Some(name) => m
-                        .store
-                        .by_name
-                        .get(&name)
-                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
-                    None => g.handles.len() == 1,
-                }
-        })
-        .map(|(_, g)| g)
-        .collect();
-    order.sort_by_key(|g| g.rank);
+    let Some(order) = with_mips(compact) else { return };
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    let mut placed = Vec::new();
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
             break;
@@ -2084,23 +2055,123 @@ fn compact(m: &mut Mips) {
             continue;
         };
         let new = g.hosted.moved(texture, size);
-        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-        for &handle in &g.handles {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, new.clone()));
-        }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
-        {
-            s.hosted = new;
-        }
         moved += 1;
         bytes += size;
+        placed.push((g, new, count, size));
     }
-    COMPACTED[0].fetch_add(moved as u64, Relaxed);
+    if placed.is_empty() {
+        return;
+    }
+    let (moved, bytes) = with_mips(|m| {
+        let (mut moved, mut bytes) = (0u64, 0u64);
+        for (g, new, count, size) in placed {
+            if !still_movable(m, &g) {
+                // (The texture placed for it goes with `new`.)
+                continue;
+            }
+            let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+            for &handle in &g.handles {
+                let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+                let Some((first, shape, _)) = r.shown.clone() else { continue };
+                exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+                r.shown = Some((first, shape, new.clone()));
+            }
+            if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+                && Arc::ptr_eq(&s.hosted, &g.hosted)
+            {
+                s.hosted = new;
+            }
+            moved += 1;
+            bytes += size;
+        }
+        (moved, bytes)
+    });
+    COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+}
+
+/// Whether `g` may still be moved, under the handles' lock again: each of
+/// its handles shows its texture still, with no change open and its upload
+/// gone ([`movable`]), and every user of it is one of them.
+fn still_movable(m: &mut Mips, g: &Group) -> bool {
+    let all_show = g.handles.iter().all(|&handle| {
+        record_in(&mut m.slots, handle).is_ok_and(|r| {
+            r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &g.hosted)) && movable(r, &g.hosted)
+        })
+    });
+    all_show && users_all_shown(m, g)
+}
+
+/// A record showing `hosted` can have it moved: no change open, its first
+/// drain's copy behind every list, a loaded handle's upload gone and no
+/// object of the layer's holding the texture.
+fn movable(r: &Record, hosted: &Hosted) -> bool {
+    r.changes.is_empty() && hosted.settled() && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+}
+
+/// Every user of `g`'s texture is one of its handles: no open change took it.
+fn users_all_shown(m: &Mips, g: &Group) -> bool {
+    match g.name {
+        Some(name) => m
+            .store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+        None => g.handles.len() == 1,
+    }
+}
+
+/// What a look of the compaction moves, in order (under the handles' lock):
+/// none when the pools need no compaction.
+fn compact(m: &mut Mips) -> Option<Vec<Group>> {
+    let (Some([_, pooled, all]), Some([_, taken_all])) = (crate::texheap::blocks(), crate::texheap::bytes()) else {
+        return None;
+    };
+    // The heaps of one texture each are full: what is taken in the pools.
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    // Past the card's target, the streaming pressure thins textures
+    // (`crate::cardmem`): space stranded in the heaps is then worth moving
+    // for even where it is a small share of them.
+    let card_over = crate::cardmem::last_figures().is_some_and(|f| f.used > f.target());
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+        return None;
+    }
+    let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    if sparse.is_empty() || free == 0 {
+        return None;
+    }
+    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    // Kept textures there go first: nothing shows them.
+    let frame = crate::frame::current();
+    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
+    COMPACTED[2].fetch_add(dropped, Relaxed);
+    // The shown textures there, by texture: the handles showing each.
+    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
+    let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let Some(at) = rank(hosted.heap()) else { continue };
+        let key = Arc::as_ptr(hosted);
+        if !movable(r, hosted) {
+            blocked.insert(key);
+            continue;
+        }
+        let handle = handle_of(index as u32, slot.generation);
+        groups
+            .entry(key)
+            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle);
+    }
+    let mut order: Vec<Group> = groups
+        .into_iter()
+        // Every user of it shows it: no open change took it.
+        .filter(|(key, g)| !blocked.contains(key) && users_all_shown(m, g))
+        .map(|(_, g)| g)
+        .collect();
+    order.sort_by_key(|g| g.rank);
+    Some(order)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
