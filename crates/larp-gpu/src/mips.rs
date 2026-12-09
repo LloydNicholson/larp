@@ -1919,36 +1919,44 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`), and every [`COMPACT_EVERY`] submissions the heaps'
-/// compaction ([`compact`]), told to its thread: its relocations made
-/// placed textures (~70 us each, up to [`COMPACT_MOST_TEXTURES`] a look) on
-/// the submission's thread, 0.5-1.5 ms of a frame the title streamed in.
-/// Its exchanges are queued as a storage worker's are ([`exchange`]).
+/// compaction ([`compact`]), told to their thread. On the submission's
+/// thread the compaction's relocations made placed textures (~70 us each, up
+/// to [`COMPACT_MOST_TEXTURES`] a look), 0.5-1.5 ms of a frame the title
+/// streamed in, and the look let go of the kept textures it dropped, 2-21 ms
+/// at times. Its exchanges are queued as a storage worker's are
+/// ([`exchange`]); a storage worker's keep looks too (`Store::keep`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
-    if COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0 {
-        compact_soon();
+    let compaction = COMPACT_LOOKS.fetch_add(1, Relaxed) % COMPACT_EVERY == 0;
+    {
+        let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
+        due.0 = true;
+        due.1 |= compaction;
     }
+    compact_soon();
 }
 
-static COMPACT_DUE: Mutex<bool> = Mutex::new(false);
+/// A look of the store is due, and of the compaction.
+static COMPACT_DUE: Mutex<(bool, bool)> = Mutex::new((false, false));
 static COMPACT_TOLD: std::sync::Condvar = std::sync::Condvar::new();
 
-/// A look of the compaction is due: its thread takes it.
+/// A look is due ([`COMPACT_DUE`]): the thread takes it.
 fn compact_soon() {
     static THREAD: std::sync::Once = std::sync::Once::new();
     THREAD.call_once(|| {
         let _ = std::thread::Builder::new().name("larp-mip-compaction".into()).spawn(|| loop {
-            {
+            let compaction = {
                 let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
-                while !*due {
+                while !due.0 {
                     due = COMPACT_TOLD.wait(due).unwrap_or_else(|e| e.into_inner());
                 }
-                *due = false;
+                std::mem::take(&mut *due).1
+            };
+            with_mips(|m| m.store.trim());
+            if compaction {
+                compact_look();
             }
-            compact_look();
         });
     });
-    *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner()) = true;
     COMPACT_TOLD.notify_one();
 }
 
