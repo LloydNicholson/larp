@@ -1607,7 +1607,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// queue's lock, so a drain takes both or neither (its making of the
 /// handle's slots finds the new entry). A texture no drain has sent waits
 /// behind the handle's entry until the drain that takes these ops has
-/// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
+/// sent them (`crate::texevents::handle_shows`, `handles_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
@@ -2632,13 +2632,16 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+pub(crate) fn sent(handles: impl IntoIterator<Item = u64>) {
+    // (Under one taking of the handles' lock: a submission's exchanges.)
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }

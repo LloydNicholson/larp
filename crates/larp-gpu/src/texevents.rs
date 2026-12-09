@@ -802,7 +802,7 @@ struct Registry {
     lingering: Slots<(Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
-    /// ([`handle_shows`], [`handle_sent`]).
+    /// ([`handle_shows`], [`handles_sent`]).
     waiting: BTreeMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2030,7 +2030,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// The slot is made of the texture judged here ([`Hold::Make`]'s
 /// [`Found`]), read under the same lock: a mip handle's texture is
 /// exchanged by a storage worker (`crate::mips` `complete`) or made the
-/// entry by a drain ([`handle_sent`]), and a second reading after the
+/// entry by a drain ([`handles_sent`]), and a second reading after the
 /// decision could find the next one with no hold. A mip handle's texture
 /// that no drain has sent waits behind its entry and is not found here
 /// ([`handle_shows`]).
@@ -2040,7 +2040,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
+/// [`handles_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -2602,7 +2602,7 @@ pub(crate) fn handle_released(handle: u64) {
 /// the entry: it waits behind it ([`Registry`]'s `waiting`), and makings go
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
-/// makes it the entry ([`handle_sent`]) and then the slots that show the
+/// makes it the entry ([`handles_sent`]) and then the slots that show the
 /// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
@@ -2653,14 +2653,25 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
+/// A drain sent the copies of each texture of `sent` ahead of its
+/// submission's lists (`Host::mips_send`, after [`Hosted::set_sent`] and
+/// before it makes the slots showing its handle again), in order, under one
+/// taking of the registry's lock (the title's threads take it at every view
+/// they write): if it waits behind the handle's entry ([`handle_shows`]),
+/// it is the entry from now on, and those that waited before it, exchanged
+/// earlier and never shown, are passed over. One that waits behind it
+/// stays, for the drain that sends it.
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    let made: Vec<u64> = with_registry(|r| {
+        sent.iter().filter(|(handle, hosted)| handle_sent_in(r, *handle, hosted)).map(|(handle, _)| *handle).collect()
+    });
+    for handle in made {
+        told(handle);
+    }
+}
+
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
         let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
@@ -2681,9 +2692,6 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
         true
-    });
-    if made {
-        told(handle);
     }
 }
 
@@ -4146,7 +4154,7 @@ mod at {
     pub(super) const EVENT_LOST: usize = 91;
     /// Mip handles' textures (`super::handle_shows`): exchanged while no
     /// drain had sent them, so waiting behind the handle's entry; made the
-    /// entry by the drain that sent them (`super::handle_sent`); passed
+    /// entry by the drain that sent them (`super::handles_sent`); passed
     /// over, never the entry (a later one made it first); makings judged on
     /// the entry's texture while one waited.
     pub(super) const HANDLE_WAITED: usize = 92;
