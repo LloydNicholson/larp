@@ -450,6 +450,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pool_budget_mb = mb(pool_budget),
         refused,
         level,
+        // (Each host pipeline's code lies in the card's memory in no pool:
+        // what the driver holds grows with them.)
+        pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
 }
