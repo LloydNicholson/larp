@@ -633,6 +633,8 @@ const MOVE_SLACK: u64 = 48 << 20;
 const MOVE_SPARSE_MILLI: u64 = 750;
 /// Submissions between two looks for chunks to move.
 const MOVE_EVERY: u64 = 2;
+/// Chunks with no room in a fuller heap a look passes over before it ends.
+const MOVE_MOST_REFUSED: u32 = 16;
 
 /// Chunks moved since the start, and their bytes.
 static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -751,7 +753,7 @@ pub(crate) fn moves() -> Option<Moves> {
     let from = move_from(&crate::heaps::tile_heaps())?;
     let scratch = scratch()?;
     let mut r = registry();
-    let (mut moves, mut old, mut bytes) = (Vec::new(), Vec::new(), 0);
+    let (mut moves, mut old, mut bytes, mut refused) = (Vec::new(), Vec::new(), 0, 0);
     'buffers: for e in r.buffers.values_mut().filter(|e| e.class == Class::Geometry && !e.dead) {
         let tiles = (e.chunk / TILE) as u32;
         for (&c, k) in &mut e.chunks {
@@ -764,7 +766,17 @@ pub(crate) fn moves() -> Option<Moves> {
                 continue;
             }
             let Some(&(_, free)) = from.iter().find(|&&(i, _)| i == k.tiles.number()) else { continue };
-            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, free) else { break 'buffers };
+            // No fuller heap with room for this chunk: others (of another
+            // size, out of an emptier heap) may still have one. Ending the
+            // look here had the same first chunk end every look, the moves
+            // stopped with 311 MB free in 48 chunk heaps.
+            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, free) else {
+                refused += 1;
+                if refused >= MOVE_MOST_REFUSED {
+                    break 'buffers;
+                }
+                continue;
+            };
             moves.push(Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
