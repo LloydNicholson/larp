@@ -1008,11 +1008,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
         let seen = drop_pause::Seen {
             any_pad: pads.iter().any(Option::is_some),
             pad_pressed: pads.iter().flatten().any(PadState::pressed),
-            key_pressed: self.presses.poll(mouse::mouse_presses(), &held),
+            key_pressed: self.presses.poll(mouse::mouse_presses(), keys.iter().map(|k| k.virtual_key)),
             blocked,
         };
         // While the pad in use is gone, no stand-in: the title shows its own
