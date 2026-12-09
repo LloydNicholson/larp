@@ -138,6 +138,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod wcslots;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
