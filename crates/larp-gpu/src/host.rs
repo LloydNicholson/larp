@@ -9059,9 +9059,12 @@ impl Host {
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
+        let began = std::time::Instant::now();
+        crate::submitzones::DRAIN_LINGER[0].fetch_add(drained.unbind.len() as u64, Ordering::Relaxed);
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
+        crate::submitzones::DRAIN_LINGER[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
@@ -9082,6 +9085,11 @@ impl Host {
                 .iter()
                 .map(|u| &*u.hosted)
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                .inspect(|h| {
+                    if h.made().is_none() {
+                        crate::submitzones::DRAIN_MADE.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -9124,6 +9132,7 @@ impl Host {
                 commands.push(MipCommand::Barriers(to_read));
             }
             // More lists where there are many copies, recorded at once.
+            crate::submitzones::DRAIN_COPIES.fetch_add(copies_count as u64, Ordering::Relaxed);
             let (sent, lists) = self.send_shared((lease, list), &commands, copies_count, "layer: texture uploads", None);
             drop(commands);
             if let Err(e) = sent {
@@ -9141,9 +9150,12 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
+        let began = std::time::Instant::now();
+        crate::submitzones::DRAIN_MIRRORS[0].fetch_add(drained.mirrors.len() as u64, Ordering::Relaxed);
+        for &handle in &drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
