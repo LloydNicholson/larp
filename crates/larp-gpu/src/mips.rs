@@ -537,11 +537,20 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    crate::host::mip_ops_queued();
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The first `most` of what waits, in order: the rest stays for the next
+/// take.
+pub(crate) fn take_some(most: usize) -> Vec<Op> {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let n = queued.len().min(most);
+    queued.drain(..n).collect()
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1591,6 +1600,8 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    drop(queued);
+    crate::host::mip_ops_queued();
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2286,6 +2297,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            drop(queued);
+            crate::host::mip_ops_queued();
         }
         handle
     });

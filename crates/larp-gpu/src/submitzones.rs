@@ -179,6 +179,10 @@ const TEXTURE_PARTS: usize = 11;
 
 /// The mip handles' copies recorded since the last line (`Host::mips_send`).
 pub(crate) static MIPS_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Of them, the card copies of levels a change keeps.
+pub(crate) static MIPS_CARD_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Of them, the copies the recorder had recorded ahead of the submission.
+pub(crate) static MIPS_AHEAD_COPIES: AtomicU64 = AtomicU64::new(0);
 /// The host textures the mip handles' list made, not made before it.
 pub(crate) static MIPS_MADE: AtomicU64 = AtomicU64::new(0);
 /// The texture events' drain: the host textures it made, not made before it,
@@ -269,7 +273,7 @@ pub(crate) fn report(frames: f64) {
         std::array::from_fn(|i| TEXTURE_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     tracing::info!(
         "texture_send by part (LARP_CARD_TIMES), ms per frame: the mip handles' copies {:.2} (of it the store's \
-         look and the heaps' compaction {:.2}, {:.1} textures moved a frame; the sends ahead {:.2}, recording {:.2} (working out its commands {:.2} with {:.1} host textures made, its close and execute {:.2}, {:.0} copies a frame), \
+         look and the heaps' compaction {:.2}, {:.1} textures moved a frame; the sends ahead {:.2}, recording {:.2} (working out its commands {:.2} with {:.1} host textures made, its close and execute {:.2}, {:.0} copies a frame, {:.0} of them card copies, {:.0} recorded ahead), \
          letting go {:.2}, slots made again {:.2}), the texture events' drain {:.2} ({:.1} host textures \
          made, {:.0} copies a frame; {:.0} slots kept on released textures, {:.2} ms; {:.0} slots mirrored, {:.2} \
          ms), slots made again that were due {:.2}, slots of released textures made null {:.2}",
@@ -282,6 +286,8 @@ pub(crate) fn report(frames: f64) {
         MIPS_MADE.swap(0, Ordering::Relaxed) as f64 / frames,
         t[TEXTURE_MIPS_EXECUTE],
         MIPS_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        MIPS_CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
+        MIPS_AHEAD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames,
         t[TEXTURE_MIPS_DROP],
         t[TEXTURE_MIPS_REMAKE],
         t[TEXTURE_DRAIN],
