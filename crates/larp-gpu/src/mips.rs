@@ -2650,18 +2650,64 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
+///
+/// Where another thread holds the handles' lock (the title's threads and
+/// the storage workers take it), the handles wait for the next call that
+/// finds it free: the submission's thread stood 0.4-0.75 ms a frame here
+/// while the title streamed. Until then [`level_image`] reads a handle's
+/// levels from its upload, which [`Unsent`] keeps mapped and which holds
+/// the bytes the queue copies; its release waits as long.
 pub(crate) fn sent(handles: impl IntoIterator<Item = u64>) {
+    let mut later = SENT_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    later.extend(handles);
+    if later.is_empty() {
+        return;
+    }
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     // (Under one taking of the handles' lock: a submission's exchanges.)
-    with_mips(|m| {
-        for handle in handles {
-            if let Ok(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-            {
-                l.unsent = None;
-                l.sent = true;
-            }
+    let m = g.get_or_insert_with(Mips::default);
+    mark_sent(m, later.drain(..));
+}
+
+/// Handles [`sent`] found the handles' lock taken for.
+static SENT_LATER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+#[test]
+fn handles_sent_while_the_lock_is_taken_wait_for_a_call_that_finds_it_free() {
+    // No handle's: its record is not found, and it is let go once marked.
+    let handle = u64::MAX - 0x5e47;
+    let waits = || SENT_LATER.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle);
+    {
+        let _taken = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        sent([handle]);
+        assert!(waits());
+    }
+    // (Other tests may hold the lock a moment.)
+    for _ in 0..1000 {
+        sent([]);
+        if !waits() {
+            return;
         }
-    });
+        std::thread::yield_now();
+    }
+    panic!("a waiting handle was not marked once the lock was free");
+}
+
+/// [`sent`] under the handles' lock.
+fn mark_sent(m: &mut Mips, handles: impl IntoIterator<Item = u64>) {
+    for handle in handles {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
+        }
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
