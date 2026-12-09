@@ -7,10 +7,15 @@
 //! menu closes and the device used carries on (Auto mode hands mapped input
 //! to whichever device pressed last).
 //!
-//! Only when the pad was the device in use (it pressed something after the
-//! keyboard and mouse last did), F10 and the pipeline hold are not holding
-//! input, and the pad's last new presses were not an odd run of Menu on
-//! its own (the pause menu is likely open already, and Menu would close it).
+//! Only in play: the pad was the device in use (it pressed something after
+//! the keyboard and mouse last did), F10 and the pipeline hold are not
+//! holding input, and the title shows no menu (a Menu press would close or
+//! change it; [`crate::mousehook::title_menus`], so never on a build whose
+//! menus larp cannot read). The resuming press only comes while the
+//! title's pause menu is still up: when it is gone (closed some other way,
+//! or never opened, in a cutscene), the next key is the title's as usual.
+
+use crate::mousehook::TitleMenus;
 
 /// From the drop (or the reconnect) to the press: the title first sees
 /// the new device at rest.
@@ -19,14 +24,15 @@ const DELAY: u64 = 100_000;
 const HOLD: u64 = 150_000;
 /// Between the pausing press and a resuming one.
 const GAP: u64 = 100_000;
+/// After the pausing press, for the title to show its pause menu: until
+/// then a resume does not ask whether it is up.
+const SETTLE: u64 = 500_000;
 
 /// What happened on the host since the last poll.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Seen {
     /// A host pad is connected.
     pub any_pad: bool,
-    /// Buttons down over all host pads.
-    pub pad_buttons: u32,
     /// A host pad has something pressed or off its rest.
     pub pad_pressed: bool,
     /// A key or mouse button went down.
@@ -49,13 +55,12 @@ pub(super) struct Act {
 #[derive(Default)]
 pub(super) struct DropPause {
     had_pad: bool,
-    buttons: u32,
     /// The last time a host pad pressed, and a key or mouse button.
     pad_last: Option<u64>,
     key_last: Option<u64>,
-    /// The pad's last new presses were an odd number of Menu alone.
-    menu_last: bool,
     paused: bool,
+    /// Until when a resume trusts the pausing press without asking the title.
+    settle: u64,
     /// The resuming key is held.
     swallow: bool,
     /// When Menu is held: from, until (the pausing press, then a resuming
@@ -64,14 +69,9 @@ pub(super) struct DropPause {
 }
 
 impl DropPause {
-    pub(super) fn poll(&mut self, seen: Seen, now: u64) -> Act {
-        let rising = seen.pad_buttons & !std::mem::replace(&mut self.buttons, seen.pad_buttons);
-        // Menu toggles the pause menu: open after an odd run of Menu presses.
-        if rising == super::MENU {
-            self.menu_last = !self.menu_last;
-        } else if rising != 0 {
-            self.menu_last = false;
-        }
+    /// One poll; `title` reads what the title shows (asked only on a drop
+    /// or a resume).
+    pub(super) fn poll(&mut self, seen: Seen, now: u64, title: impl FnOnce() -> Option<TitleMenus>) -> Act {
         if seen.pad_pressed {
             self.pad_last = Some(now);
         }
@@ -81,21 +81,34 @@ impl DropPause {
         let lost = self.had_pad && !seen.any_pad;
         let found = !self.had_pad && seen.any_pad;
         self.had_pad = seen.any_pad;
-        if self.paused {
-            if found {
-                self.resume(now + DELAY, "a pad connected");
-            } else if seen.key_pressed && !seen.blocked {
-                self.swallow = true;
-                self.resume(now, "a key or mouse button");
+        let by_key = seen.key_pressed && !seen.blocked;
+        if self.paused && (found || by_key) {
+            self.paused = false;
+            if now < self.settle || title().is_some_and(|t| t.paused) {
+                let by = if found { "a pad connected" } else { "a key or mouse button" };
+                tracing::info!("input: resuming the title after the pad dropped out: {by}");
+                self.swallow |= !found;
+                let at = if found { now + DELAY } else { now };
+                let from = self.presses.last().map_or(at, |&(_, until)| at.max(until + GAP));
+                self.presses.push((from, from + HOLD));
+            } else {
+                tracing::info!("input: the title's pause menu is gone already, no resuming press");
             }
-        } else if lost
+        } else if !self.paused
+            && lost
             && !seen.blocked
-            && !self.menu_last
             && self.pad_last.is_some_and(|pad| self.key_last.is_none_or(|key| pad > key))
         {
-            tracing::info!("input: the pad in use is gone, pausing the title (its Menu button)");
-            self.paused = true;
-            self.presses.push((now + DELAY, now + DELAY + HOLD));
+            match title() {
+                Some(TitleMenus { menu: false, .. }) => {
+                    tracing::info!("input: the pad in use is gone, pausing the title (its Menu button)");
+                    self.paused = true;
+                    self.settle = now + DELAY + HOLD + SETTLE;
+                    self.presses.push((now + DELAY, now + DELAY + HOLD));
+                }
+                Some(_) => tracing::info!("input: the pad in use is gone on a title menu, which is left as it is"),
+                None => tracing::info!("input: the pad in use is gone; the title's menus are unknown, no pause"),
+            }
         }
         if self.swallow && !seen.key_held && !seen.key_pressed {
             self.swallow = false;
@@ -104,107 +117,105 @@ impl DropPause {
         self.presses.retain(|&(_, until)| now < until);
         Act { menu: menu && !seen.blocked, swallow: self.swallow }
     }
-
-    fn resume(&mut self, at: u64, by: &str) {
-        tracing::info!("input: resuming the title after the pad dropped out: {by}");
-        self.paused = false;
-        let from = self.presses.last().map_or(at, |&(_, until)| at.max(until + GAP));
-        self.presses.push((from, from + HOLD));
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::gameinput::{A, MENU};
 
-    const PAD: Seen = Seen {
-        any_pad: true,
-        pad_buttons: 0,
-        pad_pressed: false,
-        key_pressed: false,
-        key_held: false,
-        blocked: false,
-    };
+    const PAD: Seen = Seen { any_pad: true, pad_pressed: false, key_pressed: false, key_held: false, blocked: false };
     const NONE: Seen = Seen { any_pad: false, ..PAD };
+    const KEY: Seen = Seen { key_pressed: true, key_held: true, ..NONE };
+    const PLAY: Option<TitleMenus> = Some(TitleMenus { menu: false, paused: false });
+    const PAUSED: Option<TitleMenus> = Some(TitleMenus { menu: true, paused: true });
 
-    /// Polls every 8 ms from `from` to `to`; the times Menu was held.
-    fn run(p: &mut DropPause, seen: Seen, from: u64, to: u64) -> Vec<u64> {
-        (from..to).step_by(8_000).filter(|&t| p.poll(seen, t).menu).collect()
+    /// Polls every 8 ms from `from` to `to` with the title showing `title`;
+    /// the times Menu was held.
+    fn run(p: &mut DropPause, seen: Seen, from: u64, to: u64, title: Option<TitleMenus>) -> Vec<u64> {
+        (from..to).step_by(8_000).filter(|&t| p.poll(seen, t, || title).menu).collect()
     }
 
     fn used(p: &mut DropPause, at: u64) {
-        p.poll(Seen { pad_buttons: A, pad_pressed: true, ..PAD }, at);
-        p.poll(PAD, at + 8_000);
+        p.poll(Seen { pad_pressed: true, ..PAD }, at, || PLAY);
+        p.poll(PAD, at + 8_000, || PLAY);
     }
 
     #[test]
     fn a_dropped_pad_pauses_once_and_a_key_resumes_without_reaching_the_title() {
         let mut p = DropPause::default();
         used(&mut p, 0);
-        let held = run(&mut p, NONE, 16_000, 1_000_000);
+        let held = run(&mut p, NONE, 16_000, 1_000_000, PLAY);
         assert_eq!((held.first(), held.last()), (Some(&120_000), Some(&264_000)));
         // The resuming key is kept from the title while held, then let go.
-        let key = Seen { key_pressed: true, key_held: true, ..NONE };
-        let act = p.poll(key, 1_000_000);
-        assert_eq!(act, Act { menu: true, swallow: true });
-        assert!(p.poll(Seen { key_held: true, ..NONE }, 1_008_000).swallow);
-        let held = run(&mut p, NONE, 1_016_000, 2_000_000);
+        assert_eq!(p.poll(KEY, 1_000_000, || PAUSED), Act { menu: true, swallow: true });
+        assert!(p.poll(Seen { key_held: true, ..NONE }, 1_008_000, || PAUSED).swallow);
+        let held = run(&mut p, NONE, 1_016_000, 2_000_000, PLAY);
         assert_eq!(held.last(), Some(&1_144_000));
-        assert!(!p.poll(NONE, 2_000_000).swallow);
+        assert!(!p.poll(NONE, 2_000_000, || PLAY).swallow);
         // Resumed: the next key is the title's.
-        assert_eq!(p.poll(key, 2_008_000), Act::default());
+        assert_eq!(p.poll(KEY, 2_008_000, || PLAY), Act::default());
     }
 
     #[test]
     fn a_reconnected_pad_resumes_and_another_drop_pauses_again() {
         let mut p = DropPause::default();
         used(&mut p, 0);
-        assert!(!run(&mut p, NONE, 16_000, 500_000).is_empty());
-        let held = run(&mut p, PAD, 500_000, 1_000_000);
-        assert_eq!(held.first(), Some(&604_000));
-        used(&mut p, 1_000_000);
-        assert!(!run(&mut p, NONE, 1_016_000, 1_500_000).is_empty());
+        assert!(!run(&mut p, NONE, 16_000, 1_000_000, PLAY).is_empty());
+        let held = run(&mut p, PAD, 1_000_000, 1_500_000, PAUSED);
+        assert_eq!(held.first(), Some(&1_104_000));
+        used(&mut p, 2_000_000);
+        assert!(!run(&mut p, NONE, 2_016_000, 2_500_000, PLAY).is_empty());
     }
 
     #[test]
-    fn no_pause_when_the_keyboard_was_in_use_the_pause_menu_is_open_or_f10_holds_input() {
-        // Keyboard used after the pad.
+    fn a_title_menu_is_never_closed() {
+        // A menu up as the pad goes: no press at all, keys stay the title's.
         let mut p = DropPause::default();
         used(&mut p, 0);
-        p.poll(Seen { key_pressed: true, key_held: true, ..PAD }, 20_000);
-        assert!(run(&mut p, NONE, 30_000, 1_000_000).is_empty());
-        // The pad's last press was Menu: the pause menu is up.
+        let menu = Some(TitleMenus { menu: true, paused: false });
+        assert!(run(&mut p, NONE, 16_000, 1_000_000, menu).is_empty());
+        assert_eq!(p.poll(KEY, 1_000_000, || menu), Act::default());
+        // The pause menu itself up as the pad goes.
         let mut p = DropPause::default();
         used(&mut p, 0);
-        p.poll(Seen { pad_buttons: MENU, pad_pressed: true, ..PAD }, 20_000);
-        p.poll(PAD, 28_000);
-        assert!(run(&mut p, NONE, 36_000, 1_000_000).is_empty());
-        // Menu twice: opened and closed again, so the drop pauses.
+        assert!(run(&mut p, NONE, 16_000, 1_000_000, PAUSED).is_empty());
+        assert_eq!(p.poll(KEY, 1_000_000, || PAUSED), Act::default());
+        // A build whose menus are unknown: no pause either.
         let mut p = DropPause::default();
         used(&mut p, 0);
-        for at in [20_000, 40_000] {
-            p.poll(Seen { pad_buttons: MENU, pad_pressed: true, ..PAD }, at);
-            p.poll(PAD, at + 8_000);
-        }
-        assert!(!run(&mut p, NONE, 56_000, 1_000_000).is_empty());
-        // F10 open as the pad goes.
+        assert!(run(&mut p, NONE, 16_000, 1_000_000, None).is_empty());
+        // Paused, but the pause menu was closed (or never opened): the key
+        // is the title's and no Menu press follows.
         let mut p = DropPause::default();
         used(&mut p, 0);
-        assert!(run(&mut p, Seen { blocked: true, ..NONE }, 16_000, 1_000_000).is_empty());
+        assert!(!run(&mut p, NONE, 16_000, 1_000_000, PLAY).is_empty());
+        assert_eq!(p.poll(KEY, 1_000_000, || PLAY), Act::default());
+        assert!(run(&mut p, NONE, 1_008_000, 2_000_000, PLAY).is_empty());
+    }
+
+    #[test]
+    fn no_pause_when_the_keyboard_was_in_use_or_f10_holds_input() {
+        let mut p = DropPause::default();
+        used(&mut p, 0);
+        p.poll(Seen { key_pressed: true, key_held: true, ..PAD }, 20_000, || PLAY);
+        assert!(run(&mut p, NONE, 30_000, 1_000_000, PLAY).is_empty());
+        let mut p = DropPause::default();
+        used(&mut p, 0);
+        assert!(run(&mut p, Seen { blocked: true, ..NONE }, 16_000, 1_000_000, PLAY).is_empty());
         // A pad never used.
         let mut p = DropPause::default();
-        p.poll(PAD, 0);
-        assert!(run(&mut p, NONE, 8_000, 1_000_000).is_empty());
+        p.poll(PAD, 0, || PLAY);
+        assert!(run(&mut p, NONE, 8_000, 1_000_000, PLAY).is_empty());
     }
 
     #[test]
     fn a_key_right_after_the_drop_resumes_after_the_pausing_press() {
         let mut p = DropPause::default();
         used(&mut p, 0);
-        p.poll(NONE, 16_000);
-        p.poll(Seen { key_pressed: true, key_held: true, ..NONE }, 24_000);
-        let held = run(&mut p, NONE, 32_000, 1_000_000);
+        p.poll(NONE, 16_000, || PLAY);
+        // The pause menu is not up yet: the press is trusted.
+        p.poll(KEY, 24_000, || PLAY);
+        let held = run(&mut p, NONE, 32_000, 1_000_000, PLAY);
         // Pause held 116..266 ms, then a gap, then the resume.
         assert!(held.contains(&256_000) && !held.contains(&320_000) && held.contains(&368_000));
     }

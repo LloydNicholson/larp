@@ -1052,7 +1052,6 @@ impl State {
         let keys_held = !keys.is_empty();
         let seen = drop_pause::Seen {
             any_pad: pads.iter().any(Option::is_some),
-            pad_buttons: pads.iter().flatten().fold(0, |b, p| b | p.buttons),
             pad_pressed: pads.iter().flatten().any(PadState::pressed),
             key_pressed: std::mem::replace(&mut self.mouse_presses, clicks) != clicks
                 || keys_held && !std::mem::replace(&mut self.keys_held, keys_held),
@@ -1060,7 +1059,7 @@ impl State {
             blocked,
         };
         self.keys_held = keys_held;
-        let dropped = self.drop_pause.poll(seen, now);
+        let dropped = self.drop_pause.poll(seen, now, crate::mousehook::title_menus);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();

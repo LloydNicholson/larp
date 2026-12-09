@@ -360,6 +360,41 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// What the title shows, for pausing it when the pad in use drops out
+/// (`gameinput`'s `drop_pause`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TitleMenus {
+    /// Any menu or overlay a Menu press could close or change: a front-end
+    /// screen, a pause flag, the pause, shop or map screen, the weapon /
+    /// radio wheel, or no player in the world yet (loading, start screen).
+    pub menu: bool,
+    /// The title's pause menu (its pause flags or the `pause_menu` HUD).
+    pub paused: bool,
+}
+
+/// What the title shows; `None` for another build (unknown).
+pub(crate) fn title_menus() -> Option<TitleMenus> {
+    let base = READ_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        let flag = |rva: usize| *((base + rva) as *const u8) != 0;
+        let hud = hud_table(base);
+        let shown = |hash| hud.is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, hash));
+        let paused = flag(USER_PAUSE) || flag(MENU_PAUSE) || shown(HUD_PAUSE_MENU);
+        let menu = paused
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+            || flag(UI_FRONTEND_ACTIVE)
+            || flag(SYS_PAUSE)
+            || shown(HUD_SHOP_MENU)
+            || shown(HUD_QUICK_SELECT)
+            || crate::mapmouse::is_map_active();
+        Some(TitleMenus { menu, paused })
+    }
+}
+
 /// Whether the title is on a pause menu, the map or a front-end screen, with a
 /// player in the world (for `larp_gpu::pager`'s loan past a lowered stream
 /// budget). Never true for another build.
