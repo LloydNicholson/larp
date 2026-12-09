@@ -854,10 +854,6 @@ struct State {
     mouse_presses: u32,
     /// Keys were held at the last poll.
     keys_held: bool,
-    /// The host slots with a pad at the last poll, and those kept connected
-    /// at rest for the drop-out pause's Menu press.
-    had_pads: [bool; PADS],
-    kept: Option<[bool; PADS]>,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -917,8 +913,6 @@ impl Hub {
                 drop_pause: Default::default(),
                 mouse_presses: mouse::mouse_presses(),
                 keys_held: false,
-                had_pads: [false; PADS],
-                kept: None,
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1061,25 +1055,13 @@ impl State {
             pad_pressed: pads.iter().flatten().any(PadState::pressed),
             key_pressed: std::mem::replace(&mut self.mouse_presses, clicks) != clicks
                 || keys_held && !std::mem::replace(&mut self.keys_held, keys_held),
-            key_held: keys_held || mouse::mouse_held(),
             blocked,
         };
-        self.keys_held = keys_held;
-        let dropped = self.drop_pause.poll(seen, now, crate::mousehook::title_menus);
-        let had_pads = std::mem::replace(&mut self.had_pads, pads.map(|p| p.is_some()));
-        self.kept = dropped.keep.then(|| self.kept.unwrap_or(had_pads));
-        if let Some(kept) = self.kept {
-            for (pad, kept) in pads.iter_mut().zip(kept) {
-                if kept && pad.is_none() {
-                    *pad = Some(PadState::default());
-                }
-            }
-        }
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(seen, now);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
-            keys.clear();
-        }
-        if dropped.swallow {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
@@ -1089,9 +1071,9 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped && !dropped.swallow { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1099,10 +1081,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let mut pad = pad.map(|p| with_keys(p, &keys));
-            if dropped.menu && let Some(pad) = &mut pad {
-                pad.buttons |= MENU;
-            }
+            let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);

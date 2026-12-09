@@ -1963,11 +1963,6 @@ pub(super) fn mouse_presses() -> u32 {
     MOUSE_PRESSES.load(Ordering::Relaxed)
 }
 
-/// Whether a mouse button is held down while the mouse is captured.
-pub(super) fn mouse_held() -> bool {
-    MOUSE_BUTTONS.load(Ordering::Relaxed) != 0
-}
-
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
