@@ -116,6 +116,11 @@ pub(crate) enum Kind {
     /// the layer's heaps with the card past its budget. Chunks of one size
     /// in heaps of their own fill the fullest first and empty the rest.
     CardTiles = 4,
+    /// [`Kind::CardTiles`] for chunks that never move (`crate::sparse`: the
+    /// structures' and the positions' pool's). Among the chunks that move,
+    /// they kept the heaps they lay in from emptying: the moves stopped with
+    /// 248 MB free in 43 chunk heaps on a 6 GB card.
+    CardTilesFixed = 5,
 }
 
 /// A heap's size for [`Kind::CardTiles`]. Chunks are let go in no order a
@@ -128,7 +133,7 @@ pub(crate) enum Kind {
 const TILE_HEAP: u64 = 16 << 20;
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
@@ -138,7 +143,12 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTiles)
+        matches!(self, Kind::Card | Kind::CardTiles | Kind::CardTilesFixed)
+    }
+
+    /// Whether its heaps are chunk heaps, of [`TILE_HEAP`] bytes.
+    fn tiles(self) -> bool {
+        matches!(self, Kind::CardTiles | Kind::CardTilesFixed)
     }
 }
 
@@ -232,6 +242,7 @@ static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -280,11 +291,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let size = if kind == Kind::CardTiles { TILE_HEAP } else { heap_size() };
+    let size = if kind.tiles() { TILE_HEAP } else { heap_size() };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles | Kind::CardTilesFixed => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -357,7 +370,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let on_card = kind == Kind::Card as usize || kind == Kind::CardTiles as usize;
+        let on_card =
+            kind == Kind::Card as usize || kind == Kind::CardTiles as usize || kind == Kind::CardTilesFixed as usize;
         let place = if on_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -591,20 +605,26 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    // Chunks of the card's memory lie in heaps of their own (`Kind::CardTiles`).
-    let kind = if kind == Kind::Card && len <= TILE_HEAP { Kind::CardTiles } else { kind };
+    // Chunks of the card's memory lie in heaps of their own (`Kind::CardTiles`,
+    // `Kind::CardTilesFixed`); a larger piece in the card's buffer heaps.
+    let kind = match kind {
+        Kind::Card | Kind::CardTiles if len <= TILE_HEAP => Kind::CardTiles,
+        Kind::CardTilesFixed if len <= TILE_HEAP => Kind::CardTilesFixed,
+        Kind::CardTiles | Kind::CardTilesFixed => Kind::Card,
+        kind => kind,
+    };
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
 /// For the card memory summary (`crate::cardmem`): of the card's buffer
-/// heaps and of its chunk heaps ([`Kind::CardTiles`]), the heaps, their
-/// free bytes, and the largest free piece among them.
+/// heaps and of its chunk heaps (both [`Kind::CardTiles`] kinds), the heaps,
+/// their free bytes, and the largest free piece among them.
 pub(crate) fn card_census() -> [[u64; 3]; 2] {
     let pools = pools();
-    [Kind::Card, Kind::CardTiles].map(|kind| {
-        let heaps = pools[kind as usize].heaps.iter().flatten();
+    [&[Kind::Card][..], &[Kind::CardTiles, Kind::CardTilesFixed][..]].map(|kinds| {
+        let heaps = kinds.iter().flat_map(|&kind| pools[kind as usize].heaps.iter().flatten());
         let mut out = [0u64; 3];
         for h in heaps {
             out[0] += 1;
@@ -631,6 +651,27 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
+        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        assert_eq!(heap_size_for(12 << 30), HEAP);
+        assert_eq!(heap_size_for(0), HEAP);
+        assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn reserved_buffers_chunks_have_card_heaps_of_their_own() {
+        assert!(Kind::CardTiles.on_card() && Kind::Card.on_card() && Kind::CardTilesFixed.on_card());
+        assert!(!Kind::Upload.on_card() && !Kind::Shared.on_card());
+        assert!(matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
+        assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
+        assert!(Kind::CardTiles.tiles() && Kind::CardTilesFixed.tiles() && !Kind::Card.tiles());
+        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
+        // Every chunk the reserved buffers take fits, many to a heap.
+        assert!(TILE_HEAP >= 16 * (1 << 20) && TILE_HEAP.is_multiple_of(STEP));
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
@@ -679,24 +720,5 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
-    }
-
-    #[test]
-    fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
-        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
-        assert_eq!(heap_size_for(12 << 30), HEAP);
-        assert_eq!(heap_size_for(0), HEAP);
-        assert!(SMALL_CARD_HEAP >= 2 * MOST);
-        assert_eq!(SMALL_CARD_HEAP % STEP, 0);
-    }
-
-    #[test]
-    fn reserved_buffers_chunks_have_card_heaps_of_their_own() {
-        assert!(Kind::CardTiles.on_card() && Kind::Card.on_card());
-        assert!(!Kind::Upload.on_card() && !Kind::Shared.on_card());
-        assert!(matches!(Kind::CardTiles.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardTiles as usize, KINDS - 1);
-        // Every chunk the reserved buffers take fits, many to a heap.
-        assert!(TILE_HEAP >= 16 * (1 << 20) && TILE_HEAP.is_multiple_of(STEP));
     }
 }

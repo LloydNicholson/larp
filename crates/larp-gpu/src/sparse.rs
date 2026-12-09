@@ -112,6 +112,15 @@ impl Class {
         }
     }
 
+    /// The kind of heap its chunks lie in: chunks that move ([`moves`]) apart
+    /// from those that never do, which kept heaps from emptying among them.
+    fn heaps(self) -> crate::heaps::Kind {
+        match self {
+            Class::Positions | Class::Structures => crate::heaps::Kind::CardTilesFixed,
+            Class::Geometry => crate::heaps::Kind::CardTiles,
+        }
+    }
+
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
     /// the pieces' buffers), the second.
@@ -416,7 +425,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.class.heaps(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
