@@ -850,10 +850,8 @@ struct Slot {
 struct State {
     mapped: bool,
     drop_pause: drop_pause::DropPause,
-    /// [`mouse::mouse_presses`] at the last poll.
-    mouse_presses: u32,
-    /// Keys were held at the last poll.
-    keys_held: bool,
+    /// Key and mouse button presses since the last poll.
+    presses: drop_pause::Presses,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -911,8 +909,7 @@ impl Hub {
             state: Mutex::new(State {
                 mapped: true,
                 drop_pause: Default::default(),
-                mouse_presses: mouse::mouse_presses(),
-                keys_held: false,
+                presses: drop_pause::Presses::new(mouse::mouse_presses()),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1048,13 +1045,11 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let clicks = mouse::mouse_presses();
-        let keys_held = !keys.is_empty();
+        let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
         let seen = drop_pause::Seen {
             any_pad: pads.iter().any(Option::is_some),
             pad_pressed: pads.iter().flatten().any(PadState::pressed),
-            key_pressed: std::mem::replace(&mut self.mouse_presses, clicks) != clicks
-                || keys_held && !std::mem::replace(&mut self.keys_held, keys_held),
+            key_pressed: self.presses.poll(mouse::mouse_presses(), &held),
             blocked,
         };
         // While the pad in use is gone, no stand-in: the title shows its own
