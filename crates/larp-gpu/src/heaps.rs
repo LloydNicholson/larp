@@ -619,12 +619,13 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// For the card memory summary (`crate::cardmem`): of the card's buffer
-/// heaps and of its chunk heaps (both [`Kind::CardTiles`] kinds), the heaps,
-/// their free bytes, and the largest free piece among them.
-pub(crate) fn card_census() -> [[u64; 3]; 2] {
+/// heaps, of its chunk heaps whose chunks move ([`Kind::CardTiles`]) and of
+/// those whose chunks do not ([`Kind::CardTilesFixed`]): the heaps, their
+/// free bytes, and the largest free piece among them.
+pub(crate) fn card_census() -> [[u64; 3]; 3] {
     let pools = pools();
-    [&[Kind::Card][..], &[Kind::CardTiles, Kind::CardTilesFixed][..]].map(|kinds| {
-        let heaps = kinds.iter().flat_map(|&kind| pools[kind as usize].heaps.iter().flatten());
+    [Kind::Card, Kind::CardTiles, Kind::CardTilesFixed].map(|kind| {
+        let heaps = pools[kind as usize].heaps.iter().flatten();
         let mut out = [0u64; 3];
         for h in heaps {
             out[0] += 1;

@@ -656,9 +656,9 @@ pub(crate) fn moved() -> [u64; 2] {
 /// Whether the chunk heaps (each: free bytes, size) are worth moving chunks
 /// in ([`MOVE_SLACK`]), and if so the heaps to empty: their numbers, each
 /// with its free bytes.
-fn move_from(heaps: &[(usize, u64, u64)]) -> Option<Vec<(usize, u64)>> {
+fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
     let (free, size) = heaps.iter().fold((0, 0), |(f, s), &(_, free, size)| (f + free, s + size));
-    if free < MOVE_SLACK || free * 4 < size {
+    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
         return None;
     }
     let from: Vec<(usize, u64)> = heaps
@@ -759,7 +759,11 @@ pub(crate) fn moves() -> Option<Moves> {
     if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
         return None;
     }
-    let from = move_from(&crate::heaps::tile_heaps())?;
+    // Near the card's target the quarter is not waited for (as the texture
+    // heaps' compaction, `crate::texheap::compaction_wanted`): 32 heaps held
+    // 97 MB free (19%) with the card at its target and no chunk moving.
+    let card_over = crate::cardmem::last_figures().is_some_and(|f| f.used + f.reserve() / 2 > f.target());
+    let from = move_from(&crate::heaps::tile_heaps(), card_over)?;
     let scratch = scratch()?;
     let mut r = registry();
     let (mut moves, mut old, mut bytes, mut refused) = (Vec::new(), Vec::new(), 0, 0);
@@ -918,13 +922,17 @@ mod span_tests {
         use super::move_from;
         const M: u64 = 1 << 20;
         // Too little free in all: nothing moves.
-        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)]), None);
+        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false), None);
         // Enough free: the heaps at most half taken, not an empty one.
         let heaps = [(0, 14 * M, 16 * M), (1, 2 * M, 16 * M), (2, 16 * M, 16 * M), (3, 8 * M, 16 * M), (4, 12 * M, 16 * M)];
-        assert_eq!(move_from(&heaps), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
+        assert_eq!(move_from(&heaps, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
         // A quarter free at least, whatever the bytes.
         let full: Vec<_> = (0..40).map(|i| (i, M, 16 * M)).chain([(40, 12 * M, 16 * M)]).collect();
-        assert_eq!(move_from(&full), None);
+        assert_eq!(move_from(&full, false), None);
+        // Near the card's target the slack alone decides: 32 heaps, 97 MB free.
+        let near: Vec<_> = (0..32).map(|i| (i, if i < 8 { 9 * M } else { M + M / 32 }, 16 * M)).collect();
+        assert_eq!(move_from(&near, false), None);
+        assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
     }
 
     #[test]
