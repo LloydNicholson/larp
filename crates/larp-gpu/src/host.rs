@@ -520,6 +520,120 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+/// The slots a drain's events wrote (`crate::texevents::Drained::mirrors`),
+/// made by [`mirror_aside`]'s thread while the submission's thread sends
+/// the rest ahead of its lists, and by the submission's thread too once it
+/// has (each takes the next slot of the list), until [`mirrors_made`]. A
+/// drain made 300-800 of them a frame while the title streamed, ~4 us
+/// each: up to 4 ms of the submission's thread, the card idle meanwhile.
+/// Each is made from its record as any thread's making is
+/// (`crate::descriptor::host` `HostHeap::make_from`, under the slot's lock),
+/// and all of them before the submission's lists are sent, as before.
+struct MirrorsAside {
+    handles: Vec<u64>,
+    /// The next slot of `handles` to make.
+    next: std::sync::atomic::AtomicUsize,
+    /// Slots made.
+    made: std::sync::atomic::AtomicUsize,
+    /// Which drain's: the thread takes each list once.
+    serial: u64,
+}
+
+static MIRRORS_ASIDE: Mutex<Option<std::sync::Arc<MirrorsAside>>> = Mutex::new(None);
+static MIRRORS_TOLD: std::sync::Condvar = std::sync::Condvar::new();
+static MIRRORS_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The fewest slots handed to the thread; fewer are made here at once.
+const MIRRORS_ASIDE_FEWEST: usize = 32;
+
+fn lock_mirrors() -> std::sync::MutexGuard<'static, Option<std::sync::Arc<MirrorsAside>>> {
+    MIRRORS_ASIDE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl MirrorsAside {
+    /// Makes slots of the list until none is left; true if this call made
+    /// the last of them.
+    fn make(&self) -> bool {
+        let mut last = false;
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&handle) = self.handles.get(i) else { return last };
+            crate::descriptor::mirror_now(handle);
+            last = self.made.fetch_add(1, Ordering::AcqRel) + 1 == self.handles.len();
+        }
+    }
+}
+
+/// Makes the slots at `handles` aside, or here when they are few (the
+/// thread's turn costs more than they do).
+fn mirror_aside(handles: Vec<u64>) {
+    let began = std::time::Instant::now();
+    if handles.len() < MIRRORS_ASIDE_FEWEST {
+        for &handle in &handles {
+            crate::descriptor::mirror_now(handle);
+        }
+        crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return;
+    }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-drain-mirrors".into()).spawn(|| {
+            frame_thread();
+            let mut seen = 0u64;
+            loop {
+                let aside = {
+                    let mut g = lock_mirrors();
+                    loop {
+                        match g.as_ref() {
+                            Some(a) if a.serial != seen => break a.clone(),
+                            _ => g = MIRRORS_TOLD.wait(g).unwrap_or_else(|e| e.into_inner()),
+                        }
+                    }
+                };
+                seen = aside.serial;
+                if aside.make() {
+                    let _g = lock_mirrors();
+                    MIRRORS_DONE.notify_all();
+                }
+            }
+        });
+    });
+    // (One submission at a time: the last one's were waited for.)
+    let aside = std::sync::Arc::new(MirrorsAside {
+        handles,
+        next: std::sync::atomic::AtomicUsize::new(0),
+        made: std::sync::atomic::AtomicUsize::new(0),
+        serial: {
+            static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        },
+    });
+    *lock_mirrors() = Some(aside);
+    MIRRORS_TOLD.notify_one();
+    MIRRORS_BEGAN.with(|b| b.set(Some(began)));
+}
+
+thread_local! {
+    /// When the submission's thread handed its drain's slots aside.
+    static MIRRORS_BEGAN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes what is left of the slots [`mirror_aside`] handed to its thread,
+/// and waits for those it is making.
+fn mirrors_made() {
+    let Some(aside) = lock_mirrors().take() else { return };
+    let waited = std::time::Instant::now();
+    aside.make();
+    let mut g = lock_mirrors();
+    while aside.made.load(Ordering::Acquire) < aside.handles.len() {
+        g = MIRRORS_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    crate::submitzones::DRAIN_MIRRORS_WAITED.fetch_add(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if let Some(began) = MIRRORS_BEGAN.with(|b| b.take()) {
+        crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
 /// A texture the mip handles' batch names ([`MipBatch`]): the state its
 /// commands leave it in so far, and whether it had been drained when the
 /// batch first named it (what its first commands take it from).
@@ -9406,12 +9520,8 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        let began = std::time::Instant::now();
         crate::submitzones::DRAIN_MIRRORS[0].fetch_add(drained.mirrors.len() as u64, Ordering::Relaxed);
-        for &handle in &drained.mirrors {
-            crate::descriptor::mirror_now(handle);
-        }
-        crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        mirror_aside(drained.mirrors);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -11947,6 +12057,9 @@ impl Host {
         // Chunks of the pieces' buffers moved into fuller heaps, so the
         // emptiest go back (`crate::sparse` `moves`): ahead of the lists too.
         self.tiles_move(this_submission);
+        // The slots the drain's events wrote, made aside meanwhile: before
+        // anything reads what the lists show.
+        mirrors_made();
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
