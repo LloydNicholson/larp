@@ -8,7 +8,8 @@
 //! A copy of [`MOST`] bytes or less now takes a slot of its length on
 //! [`ALIGN`] bytes in a buffer of [`CHUNK`] bytes; the copy names the slot's
 //! place in it (`crate::shadow::Shadow`'s base), so its views, copies and
-//! addresses lie in the slot.
+//! addresses lie in the slot. Buffer objects' copies (`crate::bufobj`,
+//! which the CPU writes and the GPU only reads) take slots the same way.
 //!
 //! **Slots.** A slot is cut from the end of the last buffer, or a new one is
 //! made when it does not fit. A slot let go (with its copy, which the

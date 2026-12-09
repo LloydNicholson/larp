@@ -1659,7 +1659,10 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(
+                self.slot.as_ref().map_or(self.len.next_multiple_of(1 << 16), crate::wcslots::Slot::width),
+                Ordering::Relaxed,
+            );
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2469,15 +2472,38 @@ impl Shadow {
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
-        let (buffer, direct) = match direct_buffer(size) {
-            Some(made) => made,
-            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+        // A small one: a slot of a buffer shared with others, as a small
+        // taken buffer's copy (`crate::wcslots`); its uploads are written
+        // straight into the slot.
+        let slotted = if len <= crate::wcslots::MOST && fed_direct_allowed() {
+            crate::wcslots::take(len, |bytes| {
+                if !crate::cardmem::may_place(bytes) {
+                    return None;
+                }
+                host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, bytes, true)
+            })
+        } else {
+            None
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        let (buffer, direct, slot) = match slotted {
+            Some((slot, buffer, data)) => (buffer, crate::heapfeed::Direct::new(data), Some(slot)),
+            None => {
+                let size = len.next_multiple_of(1 << 16);
+                let (buffer, direct) = match direct_buffer(size) {
+                    Some(made) => made,
+                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+                };
+                crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+                (buffer, direct, None)
+            }
+        };
+        let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
+        let size = slot.as_ref().map_or(len.next_multiple_of(1 << 16), crate::wcslots::Slot::width);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.slot = slot;
+        shadow.base = base;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.direct = direct;
