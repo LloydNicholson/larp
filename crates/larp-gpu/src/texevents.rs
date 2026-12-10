@@ -103,11 +103,15 @@ use crate::descriptor::View;
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
-/// bytes are read and detiled at the drain instead.
-const BOUND: u64 = 256 << 20;
+/// bytes are read and detiled at the drain instead. One upload heap's worth
+/// (`heaps::HEAP`, 8 arenas), so a streaming burst adds at most one 128 MiB
+/// heap in the PC's memory (on Linux each new heap is 64 order-9 pages the
+/// kernel may have to compact for; upstream PR #3571).
+const BOUND: u64 = 128 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+/// [`OWN_UPLOAD`] gets a buffer of its own. 16 MiB, as `staging::ARENA`: a
+/// 128 MiB heap holds 8 with nothing left over.
+const ARENA: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -5478,5 +5482,23 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod upload_size_tests {
+    use super::{ARENA, BOUND, OWN_UPLOAD};
+    use crate::heaps::HEAP;
+
+    /// The arenas fill a 128 MiB upload heap exactly, and the bytes waiting
+    /// for a submission never need more than one heap's worth of arenas.
+    #[test]
+    fn upload_arenas_fill_a_heap_exactly_and_the_bound_is_one_heap() {
+        for arena in [ARENA, crate::pieces::UPLOAD] {
+            assert_eq!(HEAP % arena, 0, "{arena} does not divide the heap");
+            assert!(arena > OWN_UPLOAD, "a shared arena must hold a request just under OWN_UPLOAD");
+        }
+        assert_eq!(BOUND % ARENA, 0);
+        assert!(BOUND <= HEAP, "a burst's waiting bytes fit in one upload heap");
     }
 }

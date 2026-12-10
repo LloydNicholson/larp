@@ -70,7 +70,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
+pub(crate) const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
