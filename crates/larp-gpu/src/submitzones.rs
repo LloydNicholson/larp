@@ -117,6 +117,33 @@ const PRESENT_PARTS: usize = 5;
 /// Microseconds in each part of the title's present since the last line.
 static PRESENT_US: [AtomicU64; PRESENT_PARTS] = [const { AtomicU64::new(0) }; PRESENT_PARTS];
 
+/// Our swap chain Present calls with frame generation since the last line,
+/// and of them those under [`CLOSE_PRESENT`] after the one before.
+static PRESENT_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Two Presents closer than this share one refresh of a 60 Hz display, so
+/// one of the two pictures is not shown for a refresh of its own.
+const CLOSE_PRESENT: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Whether a Present at `at` came close after the one at `last`.
+fn close_present(last: std::time::Instant, at: std::time::Instant) -> bool {
+    at.saturating_duration_since(last) < CLOSE_PRESENT
+}
+
+/// With `LARP_CARD_TIMES`: frame generation called its swap chain's Present
+/// at `at` (on the title's thread or the pacer's).
+pub(crate) fn present_called(at: std::time::Instant) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(at);
+    PRESENT_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    if last.is_some_and(|last| close_present(last, at)) {
+        PRESENT_CALLS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// With `LARP_CARD_TIMES`: part `part` of the title's present took the time
 /// since `since`.
 pub(crate) fn present_part(part: usize, since: std::time::Instant) {
@@ -187,15 +214,19 @@ pub(crate) fn report(frames: f64) {
     );
     let p: [f64; PRESENT_PARTS] =
         std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    let [calls, close] = PRESENT_CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64);
     tracing::info!(
         "the title's present by part (LARP_CARD_TIMES), ms per frame: what queues held, run {:.2}; the host's \
          present {:.2}, of it in the swap chain's Present calls {:.2} and waiting for frame generation's lock \
-         {:.2}; the frame pacer's own Present calls {:.2}",
+         {:.2}; the frame pacer's own Present calls {:.2}; frame generation's Presents {:.2} a frame, {:.1} % of \
+         them under 4 ms after the one before",
         p[PRESENT_RELEASE],
         p[PRESENT_HOST],
         p[PRESENT_SWAP],
         p[PRESENT_LOCK],
-        p[PRESENT_PACER]
+        p[PRESENT_PACER],
+        calls / frames,
+        if calls > 0.0 { 100.0 * close / calls } else { 0.0 }
     );
 }
 
@@ -314,4 +345,21 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::close_present;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn presents_under_4_ms_apart_are_close() {
+        let t = Instant::now();
+        assert!(close_present(t, t));
+        assert!(close_present(t, t + Duration::from_micros(3_999)));
+        assert!(!close_present(t, t + Duration::from_millis(4)));
+        assert!(!close_present(t, t + Duration::from_millis(17)));
+        // Out of order (two threads): not counted as apart.
+        assert!(close_present(t + Duration::from_millis(5), t));
+    }
 }

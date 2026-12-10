@@ -2732,6 +2732,7 @@ thread_local! {
 fn present_to(swap_chain: &IDXGISwapChain3) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
     let called = Instant::now();
+    crate::submitzones::present_called(called);
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
     let part = if PACING.with(std::cell::Cell::get) {
@@ -2741,6 +2742,23 @@ fn present_to(swap_chain: &IDXGISwapChain3) {
     };
     crate::submitzones::present_part(part, called);
     PRESENTED.fetch_add(1, Relaxed);
+}
+
+/// How far [`pacer`] moves the pictures that wait once the first generated
+/// one is made (`made`) `took` after the title's present, at `step` between
+/// shown pictures, or once it has waited `took` for it (not `made`).
+///
+/// Made within half a step, the card's queue is shallow: the pictures move
+/// by the time it took, so each follows the one before by a whole step.
+/// Past half a step, made or not, the queue is deep (GPU-bound): the card
+/// shows the generated picture behind a frame or more of work, and moved by
+/// that much the title's own picture (`Kept`) would be presented next to
+/// the next frame's first one, the two in one refresh (a report on #4495:
+/// 38.5 % of Presents under 4 ms after the one before, a visible hitch every
+/// half second). They keep their even steps from the title's present then;
+/// the same half step decides between the two cases with the midframe pacer.
+fn made_shift(took: Duration, made: bool, step: Duration) -> Duration {
+    if made && took < step / 2 { took } else { Duration::ZERO }
 }
 
 /// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
@@ -2801,10 +2819,10 @@ fn pacer() {
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
-            if made || (!mid_armed && took >= most) {
+            let step = p.interval / (each + 1);
+            if made || (!mid_armed && (took >= most || took >= step / 2)) {
                 p.anchor = None;
                 if mid_armed {
-                    let step = p.interval / (each + 1);
                     if took < step / 2 {
                         // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
                         MIDFRAME_TARGET.store(0, Release);
@@ -2822,7 +2840,7 @@ fn pacer() {
                         }
                     }
                 } else {
-                    let shift = took.min(most);
+                    let shift = made_shift(took, made, step).min(most);
                     for (at, _) in p.waiting.iter_mut() {
                         *at += shift;
                     }
@@ -3340,7 +3358,36 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, made_shift, midframe_safety_deadline};
+
+    #[test]
+    fn made_shift_keeps_the_title_picture_half_a_step_from_the_next_frame() {
+        let ms = Duration::from_millis;
+        // Shallow queue: moved by the time the first generated picture took.
+        assert_eq!(made_shift(ms(3), true, ms(16)), ms(3));
+        assert_eq!(made_shift(ms(7), true, ms(16)), ms(7));
+        // Deep queue (made late, or still not made): even steps from the present.
+        assert_eq!(made_shift(ms(8), true, ms(16)), Duration::ZERO);
+        assert_eq!(made_shift(ms(15), true, ms(16)), Duration::ZERO);
+        assert_eq!(made_shift(ms(8), false, ms(16)), Duration::ZERO);
+        // Whatever it took, at 2x-4x and 15-60 fps, `Kept` (queued at
+        // `step * each`) stays at least half a step ahead of the next present,
+        // so the two never share a refresh.
+        for interval in [16_667u64, 33_333, 66_667].map(Duration::from_micros) {
+            for each in 1..=3u32 {
+                let step = interval / (each + 1);
+                for took in (0..=interval.as_micros() as u64).step_by(250).map(Duration::from_micros) {
+                    for made in [false, true] {
+                        let kept = step * each + made_shift(took, made, step);
+                        assert!(
+                            kept + step / 2 <= interval,
+                            "each={each} interval={interval:?} took={took:?}: kept={kept:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
