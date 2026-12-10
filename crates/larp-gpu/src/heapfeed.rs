@@ -204,6 +204,10 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// The card buffer mapped for the CPU (`Shadow::fed_mapped`, a ReBAR
+    /// `GPU_UPLOAD` heap), or 0: then bytes go up through upload memory and
+    /// the copy queue.
+    mapped: usize,
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
@@ -779,6 +783,18 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        if let Some(mapped) = self.heap.as_ref().map(|h| h.mapped).filter(|&m| m != 0) {
+            // SAFETY: `mapped` is the fed card buffer, persistently mapped,
+            // over title memory `[start, end)`; `from..to` lies inside it.
+            take(from, unsafe { (mapped as *mut u8).add(from - start) }, byte_len);
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                // SAFETY: as above; what was just written.
+                let wrote = unsafe { std::slice::from_raw_parts((mapped as *const u8).add(from - start), byte_len) };
+                model[from - start..to - start].copy_from_slice(wrote);
+            }
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
@@ -871,7 +887,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let mapped = shadow.fed_mapped;
+        if mapped != 0 {
+            // The card buffer is mapped: the whole range goes in directly.
+            take(start, mapped as *mut u8, end - start);
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -896,17 +916,24 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in ReBAR GPU_UPLOAD card memory, written \
+                 directly from title memory at the title's announcements (LARP_REBAR_FED_HEAP=0 to go through the copy queue)"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }

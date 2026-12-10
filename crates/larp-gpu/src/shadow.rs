@@ -120,6 +120,10 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Of the fed heap: the card buffer's CPU address when it lies in a
+    /// persistently mapped ReBAR `GPU_UPLOAD` heap (`crate::heapfeed` then
+    /// writes it directly), else 0.
+    pub(crate) fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1986,6 +1990,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2101,7 +2106,21 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_REBAR_FED_HEAP` (on unless `0`/`off`/`false`): the card buffer
+        // in a ReBAR `GPU_UPLOAD` heap the CPU writes directly, with no upload
+        // memory and no copy-queue work; adapters without `GPU_UPLOAD` fall
+        // back to the card's own memory.
+        let (buffer, heap, fed_mapped) = match rebar_fed_heap()
+            .then(|| host.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten()
+        {
+            Some((buffer, heap, mapped)) => (buffer, heap, mapped as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2109,6 +2128,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -5233,5 +5253,29 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+/// `LARP_REBAR_FED_HEAP`: on unless `0`, `off` or `false`.
+fn rebar_fed_heap() -> bool {
+    rebar_fed_heap_from(std::env::var("LARP_REBAR_FED_HEAP").ok().as_deref())
+}
+
+fn rebar_fed_heap_from(asked: Option<&str>) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "off" | "false"))
+}
+
+#[cfg(test)]
+mod rebar_fed_heap_tests {
+    use super::rebar_fed_heap_from;
+
+    #[test]
+    fn on_unless_switched_off() {
+        assert!(rebar_fed_heap_from(None));
+        assert!(rebar_fed_heap_from(Some("1")));
+        assert!(rebar_fed_heap_from(Some("")));
+        for off in ["0", "off", "false", " 0 "] {
+            assert!(!rebar_fed_heap_from(Some(off)), "{off:?}");
+        }
     }
 }
