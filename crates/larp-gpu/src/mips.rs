@@ -599,26 +599,31 @@ static TO_MAKE_READY: std::sync::Condvar = std::sync::Condvar::new();
 /// made there: 30 to 45 a frame while the title streamed, some 70 us each
 /// (placed in the pools' heaps; a 6 GB card near its budget). One the
 /// change no longer holds when its turn comes is not made.
+///
+/// Where the thread could not be started (`crate::workers`), nothing is
+/// queued: a queue no thread takes from would hold its textures for the rest
+/// of the run. The texture is then made by the submission, as before.
 fn make_soon(hosted: Arc<Hosted>) {
-    static MAKER: std::sync::Once = std::sync::Once::new();
-    MAKER.call_once(|| {
-        let _ = std::thread::Builder::new().name("larp-mip-textures".into()).spawn(|| {
-            loop {
-                let batch = {
-                    let mut queued = TO_MAKE.lock().unwrap_or_else(|e| e.into_inner());
-                    while queued.is_empty() {
-                        queued = TO_MAKE_READY.wait(queued).unwrap_or_else(|e| e.into_inner());
-                    }
-                    std::mem::take(&mut *queued)
-                };
-                for hosted in batch {
-                    if worth_making(Arc::strong_count(&hosted)) {
-                        let _ = hosted.texture(crate::texevents::Maker::Thread);
-                    }
+    static MAKER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let running = crate::workers::running(&MAKER, "larp-mip-textures", || {
+        loop {
+            let batch = {
+                let mut queued = TO_MAKE.lock().unwrap_or_else(|e| e.into_inner());
+                while queued.is_empty() {
+                    queued = TO_MAKE_READY.wait(queued).unwrap_or_else(|e| e.into_inner());
+                }
+                std::mem::take(&mut *queued)
+            };
+            for hosted in batch {
+                if worth_making(Arc::strong_count(&hosted)) {
+                    let _ = hosted.texture(crate::texevents::Maker::Thread);
                 }
             }
-        });
+        }
     });
+    if !running {
+        return;
+    }
     TO_MAKE.lock().unwrap_or_else(|e| e.into_inner()).push(hosted);
     TO_MAKE_READY.notify_one();
 }
@@ -1939,11 +1944,14 @@ pub(crate) fn submission() {
 static COMPACT_DUE: Mutex<(bool, bool)> = Mutex::new((false, false));
 static COMPACT_TOLD: std::sync::Condvar = std::sync::Condvar::new();
 
-/// A look is due ([`COMPACT_DUE`]): the thread takes it.
+/// A look is due ([`COMPACT_DUE`]): the thread takes it. Where the thread
+/// could not be started (`crate::workers`), the caller takes it, as the
+/// submission did before the thread: the store is trimmed every submission
+/// all the same.
 fn compact_soon() {
-    static THREAD: std::sync::Once = std::sync::Once::new();
-    THREAD.call_once(|| {
-        let _ = std::thread::Builder::new().name("larp-mip-compaction".into()).spawn(|| loop {
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let running = crate::workers::running(&THREAD, "larp-mip-compaction", || {
+        loop {
             let compaction = {
                 let mut due = COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner());
                 while !due.0 {
@@ -1951,13 +1959,23 @@ fn compact_soon() {
                 }
                 std::mem::take(&mut *due).1
             };
-            with_mips(|m| m.store.trim());
-            if compaction {
-                compact_look();
-            }
-        });
+            compact_due(compaction);
+        }
     });
-    COMPACT_TOLD.notify_one();
+    if running {
+        COMPACT_TOLD.notify_one();
+        return;
+    }
+    let compaction = std::mem::take(&mut *COMPACT_DUE.lock().unwrap_or_else(|e| e.into_inner())).1;
+    compact_due(compaction);
+}
+
+/// The look that was due: the store's trim, and the compaction's when that was due too.
+fn compact_due(compaction: bool) {
+    with_mips(|m| m.store.trim());
+    if compaction {
+        compact_look();
+    }
 }
 
 // ---------------------------------------------------------------------------

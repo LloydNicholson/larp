@@ -575,29 +575,36 @@ fn mirror_aside(handles: Vec<u64>) {
         crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         return;
     }
-    static THREAD: std::sync::Once = std::sync::Once::new();
-    THREAD.call_once(|| {
-        let _ = std::thread::Builder::new().name("larp-drain-mirrors".into()).spawn(|| {
-            frame_thread();
-            let mut seen = 0u64;
-            loop {
-                let aside = {
-                    let mut g = lock_mirrors();
-                    loop {
-                        match g.as_ref() {
-                            Some(a) if a.serial != seen => break a.clone(),
-                            _ => g = MIRRORS_TOLD.wait(g).unwrap_or_else(|e| e.into_inner()),
-                        }
+    // Where the thread could not be started (`crate::workers`), the slots are
+    // made here, as they were before it.
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let running = crate::workers::running(&THREAD, "larp-drain-mirrors", || {
+        frame_thread();
+        let mut seen = 0u64;
+        loop {
+            let aside = {
+                let mut g = lock_mirrors();
+                loop {
+                    match g.as_ref() {
+                        Some(a) if a.serial != seen => break a.clone(),
+                        _ => g = MIRRORS_TOLD.wait(g).unwrap_or_else(|e| e.into_inner()),
                     }
-                };
-                seen = aside.serial;
-                if aside.make() {
-                    let _g = lock_mirrors();
-                    MIRRORS_DONE.notify_all();
                 }
+            };
+            seen = aside.serial;
+            if aside.make() {
+                let _g = lock_mirrors();
+                MIRRORS_DONE.notify_all();
             }
-        });
+        }
     });
+    if !running {
+        for &handle in &handles {
+            crate::descriptor::mirror_now(handle);
+        }
+        crate::submitzones::DRAIN_MIRRORS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return;
+    }
     // (One submission at a time: the last one's were waited for.)
     let aside = std::sync::Arc::new(MirrorsAside {
         handles,
@@ -841,11 +848,14 @@ static MIP_QUEUED_TOLD: std::sync::Condvar = std::sync::Condvar::new();
 const MIP_OPS_A_TURN: usize = 8;
 
 /// `crate::mips` queued ops: the recorder takes them ([`mip_recorder`]).
+/// Where the thread could not be started (`crate::workers`), the ops stay
+/// queued for the submission, which records what the recorder has not taken
+/// (`Host::mips_send`), as before the recorder.
 pub(crate) fn mip_ops_queued() {
-    static RECORDER: std::sync::Once = std::sync::Once::new();
-    RECORDER.call_once(|| {
-        let _ = std::thread::Builder::new().name("larp-mip-recorder".into()).spawn(mip_recorder);
-    });
+    static RECORDER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !crate::workers::running(&RECORDER, "larp-mip-recorder", mip_recorder) {
+        return;
+    }
     *MIP_QUEUED.lock().unwrap_or_else(|e| e.into_inner()) = true;
     MIP_QUEUED_TOLD.notify_one();
 }
