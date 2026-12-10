@@ -42,6 +42,17 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **Heaps in the PC's memory linger.** An empty upload, read-back or shared
+//! heap other than the spare is released only once it has stayed empty for
+//! [`PC_LINGER`]. Released at once, a burst of uploads past one heap made one
+//! and released it seconds later, again at every burst: on Linux each new
+//! heap is 128 MiB the kernel driver allocates in 2 MiB blocks, and with the
+//! PC's memory fragmented the thread making it waited for the kernel to
+//! compact memory for each (0.3-1.2 s game freezes on an RX 9060 XT under
+//! RADV, the stacks `vkAllocateMemory` -> `amdgpu_gem_create_ioctl` ->
+//! `ttm_pool_alloc` -> `try_to_compact_pages`, order 9). The card's heaps go
+//! as before: its memory is the scarcer.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -51,6 +62,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -70,6 +82,12 @@ fn piece_len(size: u64) -> Option<u64> {
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// How long an empty heap in the PC's memory, other than its kind's spare,
+/// is kept before it is released (module comment, "Heaps in the PC's memory
+/// linger"): longer than the gaps between upload bursts seen in play (20 s
+/// to 90 s).
+const PC_LINGER: Duration = Duration::from_secs(300);
+
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -86,15 +104,33 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// The kind numbered `n` (`Kind as usize`).
+    fn from_number(n: usize) -> Kind {
+        match n {
+            0 => Kind::Card,
+            1 => Kind::Upload,
+            2 => Kind::ReadBack,
+            _ => Kind::Shared,
+        }
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    /// How long an empty heap of the kind numbered `kind`, not its spare, is
+    /// kept ([`PC_LINGER`]; none for the card's).
+    fn linger(kind: usize) -> Duration {
+        if kind == Kind::Card as usize { Duration::ZERO } else { PC_LINGER }
     }
 }
 
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// Since when every piece has been free (`None` while one is taken).
+    empty_since: Option<Instant>,
 }
 
 impl Heap {
@@ -221,6 +257,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -266,6 +303,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -288,29 +326,48 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its kind's spare (module comment,
-/// "Heaps go back").
+/// A piece free again: joined with the free pieces beside it. Empty heaps
+/// are then released but for the kind's spare, those in the PC's memory once
+/// they have stayed empty for [`PC_LINGER`] (module comment, "Heaps go
+/// back", "Heaps in the PC's memory linger").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
-    let released = {
+    let now = Instant::now();
+    let released: Vec<Heap> = {
         let mut pools = pools();
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
-        } else {
-            None
+        if h.empty() && h.empty_since.is_none() {
+            h.empty_since = Some(now);
         }
+        let empty = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or(now))));
+        let go = to_release(empty, now, Kind::linger(kind));
+        go.into_iter().filter_map(|i| pool.heaps[i].take()).collect()
     };
-    // Dropped outside the lock: the host's release of the heap.
-    if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    // Dropped outside the lock: the host's release of the heaps.
+    for h in released {
+        crate::hostmem::heap_of_pieces_gone(Kind::from_number(kind).place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Of the empty heaps (number, empty since), those to release now: all but
+/// the spare, the one empty the longest (the lower number where two are
+/// even), and of those only the ones empty for `linger` or longer.
+fn to_release(empty: impl Iterator<Item = (usize, Instant)>, now: Instant, linger: Duration) -> Vec<usize> {
+    let mut empty: Vec<(usize, Instant)> = empty.collect();
+    empty.sort_by_key(|&(i, since)| (since, i));
+    empty
+        .into_iter()
+        .skip(1)
+        .filter(|&(_, since)| now.saturating_duration_since(since) >= linger)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -535,6 +592,41 @@ mod tests {
         free.give_back(0, MOST);
         assert!(free.empty(MOST));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+    }
+
+    /// The card's empty heaps go at once but for the spare, the one empty
+    /// the longest: as before the PC's heaps lingered.
+    #[test]
+    fn the_cards_empty_heaps_go_at_once_but_for_the_spare() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(5);
+        let empty = [(0, t0), (3, now), (5, t0 + Duration::from_millis(1))];
+        assert_eq!(to_release(empty.into_iter(), now, Kind::linger(Kind::Card as usize)), [5, 3]);
+        // One empty heap alone is the spare.
+        assert!(to_release([(2, now)].into_iter(), now, Duration::ZERO).is_empty());
+        assert!(to_release(std::iter::empty(), now, Duration::ZERO).is_empty());
+    }
+
+    /// An upload burst past one heap made a second, emptied seconds later:
+    /// it is kept for the next burst, and released only once it has stayed
+    /// empty for `PC_LINGER`. The spare is never released.
+    #[test]
+    fn an_empty_heap_in_the_pcs_memory_lingers_before_it_goes() {
+        let linger = Kind::linger(Kind::Upload as usize);
+        assert_eq!(linger, PC_LINGER);
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            assert_eq!(Kind::linger(kind as usize), PC_LINGER);
+            assert_eq!(Kind::from_number(kind as usize) as usize, kind as usize);
+        }
+        let spare_since = Instant::now();
+        let second_since = spare_since + Duration::from_secs(40);
+        let heaps = |now| to_release([(0, spare_since), (1, second_since)].into_iter(), now, linger);
+        // The next burst comes 20 s to 90 s later: the second heap is still there.
+        assert!(heaps(second_since + Duration::from_secs(90)).is_empty());
+        assert!(heaps(second_since + PC_LINGER - Duration::from_millis(1)).is_empty());
+        // Unused for `PC_LINGER`: released, the spare kept.
+        assert_eq!(heaps(second_since + PC_LINGER), [1]);
+        assert_eq!(heaps(second_since + 10 * PC_LINGER), [1]);
     }
 
     #[test]
