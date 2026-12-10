@@ -900,8 +900,13 @@ impl Lanes {
             let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
                 break;
             };
+            // (After `continues`: a read that starts earlier in the file would
+            // underflow the span.)
+            if !continues(last, next) {
+                break;
+            }
             let span = next.offset + u64::from(next.source_size) - jobs[0].request.offset;
-            if !continues(last, next) || span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+            if span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
                 break;
             }
             let Some(job) = self.take_front(id, class) else {
