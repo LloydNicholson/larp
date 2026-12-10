@@ -132,6 +132,22 @@ pub(crate) enum Kind {
 /// spare kept empty is 16 MiB.
 const TILE_HEAP: u64 = 16 << 20;
 
+/// A heap's size for [`Kind::CardTilesFixed`]. Their chunks are the structures' single tiles
+/// (`crate::rt` `BLOCK_CHUNK`) and the positions' pool's 1 MiB, let go in no order and never
+/// moved: a heap of [`TILE_HEAP`] held 256 such tiles and seldom emptied, and a 6 GB card kept
+/// 13 of them with 125-145 MB free after the world loaded. Heaps of a quarter the size empty
+/// four times as often for the same spread of chunks.
+const FIXED_TILE_HEAP: u64 = 4 << 20;
+
+/// The size of a new heap of `kind`.
+fn heap_size_of(kind: Kind) -> u64 {
+    match kind {
+        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        _ if kind.tiles() => TILE_HEAP,
+        _ => heap_size(),
+    }
+}
+
 /// How many [`Kind`]s there are.
 const KINDS: usize = 6;
 
@@ -291,7 +307,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let size = if kind.tiles() { TILE_HEAP } else { heap_size() };
+    let size = heap_size_of(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -609,7 +625,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     // `Kind::CardTilesFixed`); a larger piece in the card's buffer heaps.
     let kind = match kind {
         Kind::Card | Kind::CardTiles if len <= TILE_HEAP => Kind::CardTiles,
-        Kind::CardTilesFixed if len <= TILE_HEAP => Kind::CardTilesFixed,
+        Kind::CardTilesFixed if len <= FIXED_TILE_HEAP => Kind::CardTilesFixed,
         Kind::CardTiles | Kind::CardTilesFixed => Kind::Card,
         kind => kind,
     };
@@ -672,6 +688,12 @@ mod tests {
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         // Every chunk the reserved buffers take fits, many to a heap.
         assert!(TILE_HEAP >= 16 * (1 << 20) && TILE_HEAP.is_multiple_of(STEP));
+        // The fixed chunks (a structure's tile, the positions' pool's 1 MiB) get heaps of a
+        // quarter the size, which still hold several of the largest.
+        assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_of(Kind::CardTiles), TILE_HEAP);
+        assert!(FIXED_TILE_HEAP < TILE_HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
+        assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
     }
 
     #[test]
