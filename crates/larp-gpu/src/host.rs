@@ -18664,6 +18664,61 @@ impl Host {
         Some((buffer, heap))
     }
 
+    /// [`Host::uav_buffer_in_heap`], with the heap a ReBAR
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` one and the buffer persistently mapped
+    /// for the CPU's writes. `None` if the adapter has no `GPU_UPLOAD`
+    /// heaps, or refuses the heap, the buffer or its mapping.
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            tracing::warn!(size, "host buffers: no GPU_UPLOAD heap for the fed graphics heap; using the card's memory");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a live buffer placed in a `GPU_UPLOAD` heap, which may be mapped.
+        if unsafe { buffer.Map(0, Some(&empty), Some(&mut data)) }.is_err() || data.is_null() {
+            tracing::warn!(size, "host buffers: the GPU_UPLOAD fed graphics heap would not map; using the card's memory");
+            return None;
+        }
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
     /// `from` (a multiple of 64 KiB) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
