@@ -211,12 +211,13 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
-        let keep_resident = if compute {
+        let always_keep = if compute {
             !(*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all())
         } else {
-            let guarded = keep_drawn || keep_quad || world;
-            keep_graphics_pipelines() || kept_under_commit_guard(guarded, commit_low)
+            keep_graphics_pipelines()
         };
+        let guarded = keep_drawn || keep_quad || world;
+        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
