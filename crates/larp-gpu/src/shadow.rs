@@ -5101,17 +5101,30 @@ fn direct_buffer(size: u64) -> Option<(ID3D12Resource, Option<crate::heapfeed::D
 
 /// Whether the fed heap, buffer objects' and taken buffers' copies may lie
 /// in card memory the CPU maps and be written there with no copies
-/// (`crate::heapfeed::Direct`): yes unless `LARP_FED_DIRECT=0`, a way back
-/// to the copy queue while the direct path soaks on more cards; to be
-/// removed once it has.
+/// (`crate::heapfeed::Direct`). By default only on a discrete NVIDIA card
+/// under native Windows, where it was measured (CONTRIBUTING Rule 2): AMD
+/// and Linux/Proton keep the copy queue until they have been validated.
+/// `LARP_FED_DIRECT=1` turns it on anywhere (for those validation runs),
+/// `0` off anywhere; the variable goes once the path has soaked on them.
 fn fed_direct_allowed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| fed_direct_from(std::env::var("LARP_FED_DIRECT").ok().as_deref()))
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    // Asked before the host is made: no, and not kept.
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    let validated = host.is_discrete_nvidia() && !crate::host::on_wine();
+    *ON.get_or_init(|| fed_direct_from(std::env::var("LARP_FED_DIRECT").ok().as_deref(), validated))
 }
 
-/// [`fed_direct_allowed`] for the variable's value.
-fn fed_direct_from(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+/// [`fed_direct_allowed`] for the variable's value, on a host where the
+/// path is `validated` (native Windows, discrete NVIDIA) or not.
+fn fed_direct_from(value: Option<&str>, validated: bool) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => validated,
+    }
 }
 
 /// The fed heap's copy for the title buffer `[start, start + len)` of the
@@ -5451,12 +5464,19 @@ mod tests {
     }
 
     #[test]
-    fn fed_direct_is_on_unless_set_to_zero() {
-        assert!(fed_direct_from(None));
-        assert!(fed_direct_from(Some("1")));
-        assert!(fed_direct_from(Some("")));
-        assert!(!fed_direct_from(Some("0")));
-        assert!(!fed_direct_from(Some(" 0 ")));
+    fn fed_direct_is_on_by_default_only_on_native_windows_nvidia() {
+        // Native Windows NVIDIA: on unless turned off.
+        assert!(fed_direct_from(None, true));
+        assert!(fed_direct_from(Some("1"), true));
+        assert!(fed_direct_from(Some(""), true));
+        assert!(!fed_direct_from(Some("0"), true));
+        assert!(!fed_direct_from(Some(" 0 "), true));
+        // AMD, Linux/Proton: off unless turned on for a validation run.
+        assert!(!fed_direct_from(None, false));
+        assert!(!fed_direct_from(Some(""), false));
+        assert!(fed_direct_from(Some("1"), false));
+        assert!(fed_direct_from(Some(" 1 "), false));
+        assert!(!fed_direct_from(Some("0"), false));
     }
 
     #[test]
