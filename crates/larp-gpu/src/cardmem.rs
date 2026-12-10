@@ -407,8 +407,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, f.target());
+        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
+}
+
+/// Free space in the texture heaps the pool's next textures are placed in,
+/// less one heap (the allocator keeps one empty): room under the card's
+/// target for the elastic budget (`crate::pager`).
+fn texture_heap_room() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
+    })
 }
 
 /// Frames between two [`summary`] lines (about half a minute at 30).

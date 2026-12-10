@@ -1128,6 +1128,13 @@ static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
 // times a frame and shed slowly (`crate::cardmem` module comment), one at its
 // use refuses only what is new, as at any budget. Only for the budget set
 // automatically for this card: one the launch asked for stands.
+//
+// The card's use counts the free space in the texture heaps (`crate::texheap`),
+// which the pool's next textures are placed in before any heap is made: on a
+// 6 GB card the use sat at the target with 170-250 MB of it free there, and
+// the budget never rose from its floor while the title was refused tens of
+// millions of hand-outs a minute (a report on #4495). That room, less the
+// allocator's one spare heap, counts as room under the target.
 
 /// The budget set for this card, and the most the elastic one rises to (the
 /// title's own, within the arena); 0: none set, nothing moves.
@@ -1141,9 +1148,21 @@ const ELASTIC_CALM: u64 = 300;
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
 /// bounds, the pool's use `used`, refusals for the budget this frame,
-/// `calm` frames without any, and the card's use against its target.
-fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
-    if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
+/// `calm` frames without any, and the card's use against its target, of it
+/// `room` free in the texture heaps for the pool's next textures.
+#[allow(clippy::too_many_arguments)]
+fn elastic_next(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+) -> u64 {
+    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
         return (budget + ELASTIC_STEP).min(most);
     }
     if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
@@ -1155,8 +1174,9 @@ fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm
 }
 
 /// One frame's step of the elastic budget (comment above), with the card's
-/// use and target: the new budget if it moved.
-pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+/// use, the free space in the texture heaps and the target: the new budget
+/// if it moved.
+pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
@@ -1170,7 +1190,7 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, target);
+    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
     if next == budget {
         return None;
     }
@@ -1423,22 +1443,28 @@ mod tests {
         let (base, most) = (2400 * MB, 3968 * MB);
         let target = 4899 * MB;
         // Refused at the budget, the card with room: one step up a frame.
-        assert_eq!(elastic_next(base, base, most, base, 500, 0, 2700 * MB, target), base + ELASTIC_STEP);
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, 2700 * MB, 0, target), base + ELASTIC_STEP);
         // Not past the title's own.
-        assert_eq!(elastic_next(most, base, most, most, 500, 0, 2700 * MB, target), most);
+        assert_eq!(elastic_next(most, base, most, most, 500, 0, 2700 * MB, 0, target), most);
         // The card at its target: refused as before, no rise.
-        assert_eq!(elastic_next(base, base, most, base, 500, 0, target, target), base);
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target, 0, target), base);
+        // At its target with room in the texture heaps: that room counts.
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target, 200 * MB, target), base + ELASTIC_STEP);
+        // Less room than a step: no rise.
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target, ELASTIC_STEP / 2, target), base);
+        // Room never lowers it: calm or past the target it goes down as before.
+        assert_eq!(elastic_next(3000 * MB, base, most, 1500 * MB, 0, 1, target + MB, 500 * MB, target), 3000 * MB - ELASTIC_STEP);
         // Calm: a step down a frame, toward the lowered budget.
         let raised = 3000 * MB;
-        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised - ELASTIC_STEP);
+        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, ELASTIC_CALM, 4000 * MB, 0, target), raised - ELASTIC_STEP);
         // Never under the pool's use (rounded up to a step).
-        assert_eq!(elastic_next(raised, base, most, 2990 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised);
+        assert_eq!(elastic_next(raised, base, most, 2990 * MB, 0, ELASTIC_CALM, 4000 * MB, 0, target), raised);
         // The card past its target lowers it without the calm, still not under the use.
-        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, target), raised - ELASTIC_STEP);
+        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, 0, target), raised - ELASTIC_STEP);
         // Not calm yet and the card with room: it stays.
-        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, target), raised);
+        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
-        assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, target), base);
+        assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
     }
 
     #[test]
