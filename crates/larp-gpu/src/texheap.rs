@@ -338,4 +338,80 @@ mod tests {
         assert_eq!(block_for(0), BLOCK);
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_fail_growths(count: i32);
+    }
+
+    /// The shim's counts of its heaps grow a map and a list, which throw where
+    /// memory is short: the shim answers a failure and gives the allocator's
+    /// piece back, and nothing is thrown across to Rust (which would end the
+    /// process). On WARP, which every Windows has.
+    #[test]
+    fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
+        // allocator made here, with pointers to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), SMALL_CARD_BLOCK, &mut heaps).ok().expect("allocator");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = |texture: &mut *mut c_void| {
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, texture, &mut bytes, &mut how, &mut saved)
+            };
+            let taken = || {
+                let (mut all, mut taken) = (0, 0);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                taken
+            };
+
+            // Both tries (on 4 KiB, then at the default alignment) fail to count their piece.
+            larp_d3d12ma_fail_growths(2);
+            let mut texture = std::ptr::null_mut();
+            assert_eq!(place(&mut texture), E_OUTOFMEMORY);
+            assert!(texture.is_null());
+            assert_eq!(taken(), 0, "the allocator's piece is given back");
+
+            // And the shim works on: no lock is left taken, nothing is counted twice.
+            larp_d3d12ma_fail_growths(0);
+            place(&mut texture).ok().expect("placed once memory is there");
+            let texture = ID3D12Resource::from_raw(texture);
+            assert!(taken() > 0);
+
+            // The sparse heaps' list cannot grow: none is found, nothing is free.
+            let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
+            larp_d3d12ma_fail_growths(1);
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!((count, free), (0, 0));
+            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
+
+            drop(texture);
+            assert_eq!(taken(), 0);
+        }
+    }
 }
