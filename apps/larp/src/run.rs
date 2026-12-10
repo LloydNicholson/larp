@@ -196,17 +196,6 @@ pub fn run(
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
-                Err(refused) => println!("prompts        {label}: {refused}"),
-            }
-        }
-        if style.is_none()
-            && !follow
-            && dump.is_some()
-            && let Some(b) = build
-        {
-            match unsafe { larp_game::prompts::hook::install_dump_only(&image, b.key_prompts) } {
-                Ok(()) => println!("movies         copied to {}", std::path::Path::new(dump.as_ref().unwrap()).display()),
-                Err(refused) => println!("movies         not copied: {refused}"),
             }
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
