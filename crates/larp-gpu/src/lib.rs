@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod workers;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -141,6 +142,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod wcslots;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
