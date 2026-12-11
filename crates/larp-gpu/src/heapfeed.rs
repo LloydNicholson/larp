@@ -219,6 +219,12 @@ const SMALL_MAX: usize = 4096;
 const COALESCE_GAP: u64 = 512;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
+/// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
+/// bytes, but each announcement also keeps a `SmallWrite` and each flush plan a
+/// `CoalescedBlock` per sparse write, so the count is capped separately: the
+/// metadata peak stays below `MAX_PENDING_WRITES * (16 + 40)` B (~448 KiB on
+/// x64) however small the payload writes are.
+const MAX_PENDING_WRITES: usize = 8192;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
@@ -234,9 +240,18 @@ fn coalesce_on() -> bool {
     })
 }
 
+/// Whether a small write of `next` bytes must flush first: the buffered
+/// metadata (write count) or the snapshot scratch (payload bytes) would exceed
+/// its cap. Both are bounded independently of how small the writes are.
+fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
+    pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
+}
+
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
 /// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
 /// increasing in chronological capture order across partial flush retries.
+/// At most `MAX_PENDING_WRITES` entries are buffered ([`pending_over_cap`]),
+/// bounding the coalescer's metadata independently of the payload bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmallWrite {
     at: u64,
@@ -796,7 +811,7 @@ impl Feed {
             return Ok(());
         }
         if coalesce_on() && byte_len <= SMALL_MAX {
-            if self.scratch.len() + byte_len > SCRATCH_CAP {
+            if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
@@ -2440,6 +2455,66 @@ mod coalesce_tests {
         }
         assert!(total_gap <= max_total_gap, "total bridged gap {total_gap} exceeded budget {max_total_gap}");
         assert!(blocks.len() > 2, "sparse writes must split once span/gap caps are hit");
+    }
+
+    #[test]
+    fn pending_metadata_cap_bounds_sparse_one_byte_writes() {
+        // The predicate `queue()` uses: the count cap flips exactly at
+        // `MAX_PENDING_WRITES`, the scratch cap still bounds payload bytes.
+        assert!(!pending_over_cap(MAX_PENDING_WRITES - 1, 0, 1));
+        assert!(pending_over_cap(MAX_PENDING_WRITES, 0, 1));
+        assert!(!pending_over_cap(0, SCRATCH_CAP - 1, 1));
+        assert!(pending_over_cap(0, SCRATCH_CAP, 1));
+
+        // Adversarial feed: 1-byte writes 514 B apart (gap 513 > COALESCE_GAP),
+        // so none merge and each one needs its own `CoalescedBlock`. 16,384
+        // writes is two full cap windows plus change.
+        let step = COALESCE_GAP + 2;
+        let mut pending: Vec<SmallWrite> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut peak_writes = 0usize;
+        let mut peak_metadata = 0usize;
+        let mut flushes = 0usize;
+        for i in 0..(MAX_PENDING_WRITES as u64 * 2) {
+            if pending_over_cap(pending.len(), scratch.len(), 1) {
+                // What `flush_pending` plans before handing blocks to staging.
+                let mut blocks = Vec::new();
+                coalesce_spans_into(
+                    &mut pending,
+                    0,
+                    &[],
+                    COALESCE_GAP,
+                    MAX_SPAN_BYTES,
+                    MAX_BRIDGED_GAP_BYTES,
+                    &mut blocks,
+                );
+                assert_eq!(blocks.len(), pending.len(), "sparse writes must not merge");
+                let retained = pending.len() * std::mem::size_of::<SmallWrite>()
+                    + blocks.len() * std::mem::size_of::<CoalescedBlock>();
+                assert!(retained <= 1 << 20, "flush metadata {retained} B over 1 MiB");
+                pending.clear();
+                scratch.clear();
+                flushes += 1;
+            }
+            let off = scratch.len() as u32;
+            scratch.push(0);
+            pending.push(SmallWrite { at: i * step, scratch_off: off, len: 1 });
+            peak_writes = peak_writes.max(pending.len());
+            assert!(pending.len() <= MAX_PENDING_WRITES, "buffered {} writes over the cap", pending.len());
+            // Worst-case plan for this buffered state: one block per write.
+            let metadata = pending.len()
+                * (std::mem::size_of::<SmallWrite>() + std::mem::size_of::<CoalescedBlock>());
+            peak_metadata = peak_metadata.max(metadata);
+            assert!(metadata <= 1 << 20, "buffered metadata {metadata} B over 1 MiB");
+        }
+        assert_eq!(peak_writes, MAX_PENDING_WRITES, "the cap must actually be reached");
+        assert_eq!(flushes, 1, "two cap windows need exactly one early flush");
+        assert_eq!(
+            peak_metadata,
+            MAX_PENDING_WRITES
+                * (std::mem::size_of::<SmallWrite>() + std::mem::size_of::<CoalescedBlock>())
+        );
+        assert_eq!(peak_metadata, 458_752, "x64 metadata budget changed");
     }
 
     #[test]

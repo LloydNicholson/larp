@@ -249,7 +249,7 @@ fn pinned_version() -> Option<ffx::OverrideVersion> {
         return None;
     };
     tracing::info!(requested = want, selected = %name, id = format_args!("{id:#x}"), "FSR: upscaler version pinned (LARP_FSR_VERSION)");
-    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id })
+    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version: id })
 }
 
 /// The version description in the chain of the title's creation, if it has
