@@ -5,7 +5,6 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -31,13 +30,6 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
-
-static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// Schedules an open on the input poll so the activating press is consumed.
-pub(super) fn request_open() {
-    OPEN_REQUESTED.store(true, Ordering::Release);
-}
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -522,17 +514,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
-    if open_requested || pressed & TOGGLE != 0 {
-        if !s.menu.open {
+    if pressed & TOGGLE != 0 {
+        if s.menu.open {
+            close(s);
+        } else {
             s.menu.open = true;
             super::set_menu_open(true);
             #[cfg(windows)]
             mouse::on_settings_opened();
             s.menu.swallow = None;
             show(s);
-        } else if !open_requested {
-            close(s);
         }
         return true;
     }

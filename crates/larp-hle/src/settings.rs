@@ -22,7 +22,6 @@ mod extra;
 mod file;
 mod look;
 mod menu;
-pub mod pause;
 pub mod recommend;
 mod share;
 
