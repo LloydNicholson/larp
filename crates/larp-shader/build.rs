@@ -33,6 +33,7 @@ const AUX: &[&str] = &[
     "src/emit/host.rs",
     "src/emit/partial_wave_tests.rs",
     "src/emit/rect.rs",
+    "src/emit/tail_tests.rs",
     "src/emit/validator.rs",
     "src/ir/tests.rs",
 ];

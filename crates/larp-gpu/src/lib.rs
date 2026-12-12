@@ -51,6 +51,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod vkqueue;
 mod poolheap;
 mod ownedslab;
 mod copyheaps;
