@@ -23,7 +23,8 @@
 //!
 //! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -114,8 +115,10 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
-/// Byte offset just past the last element of a buffer view, saturating on overflow.
-fn element_view_end(first: u64, count: u32, element: u64) -> u64 {
+/// Where a buffer view by element of `count` elements from `first`, each of
+/// `element` bytes, ends, in bytes; the title's numbers, so saturated, never
+/// wrapped (a wrapped end would look like one inside the first 4 GiB).
+fn view_end(first: u64, count: u32, element: u64) -> u64 {
     first
         .saturating_add(u64::from(count))
         .saturating_mul(element)
@@ -177,11 +180,13 @@ pub(crate) fn srv(
         // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
         // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
         // module notes); on such a device it removed the device or left a view that faulted.
-        // It is made a null view instead, said once.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        let end = element_view_end(view.FirstElement, view.NumElements, element);
-        if element > 0 && end > LIMIT {
+        let end = view_end(view.FirstElement, view.NumElements, element);
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -273,25 +278,25 @@ mod tests {
     }
 
     #[test]
-    fn element_view_end_respects_limit_boundary() {
-        assert_eq!(element_view_end(0, 0x3FFF_FFF0, 4), LIMIT);
-        assert_eq!(element_view_end(0, 0x3FFF_FFF1, 4), 0xFFFF_FFC4);
-        assert!(element_view_end(0, 0x3FFF_FFF1, 4) > LIMIT);
-        assert_eq!(element_view_end(0x3FFF_FFF0, 1, 4), 0xFFFF_FFC4);
-        assert!(element_view_end(0x3FFF_FFF0, 1, 4) > LIMIT);
-        assert_eq!(element_view_end(0x0FFF_FFFC, 0, 16), LIMIT);
-        assert_eq!(element_view_end(0x0FFF_FFFC, 1, 16), 0xFFFF_FFD0);
-        assert!(element_view_end(0x0FFF_FFFC, 1, 16) > LIMIT);
-        assert_eq!(element_view_end(100, 50, 0), 0);
+    fn view_end_respects_limit_boundary() {
+        assert_eq!(view_end(0, 0x3FFF_FFF0, 4), LIMIT);
+        assert_eq!(view_end(0, 0x3FFF_FFF1, 4), 0xFFFF_FFC4);
+        assert!(view_end(0, 0x3FFF_FFF1, 4) > LIMIT);
+        assert_eq!(view_end(0x3FFF_FFF0, 1, 4), 0xFFFF_FFC4);
+        assert!(view_end(0x3FFF_FFF0, 1, 4) > LIMIT);
+        assert_eq!(view_end(0x0FFF_FFFC, 0, 16), LIMIT);
+        assert_eq!(view_end(0x0FFF_FFFC, 1, 16), 0xFFFF_FFD0);
+        assert!(view_end(0x0FFF_FFFC, 1, 16) > LIMIT);
+        assert_eq!(view_end(100, 50, 0), 0);
     }
 
     #[test]
-    fn element_view_end_saturates_instead_of_wrapping() {
-        let end = element_view_end(u64::MAX - 2, 4, 4);
+    fn view_end_saturates_instead_of_wrapping() {
+        let end = view_end(u64::MAX - 2, 4, 4);
         assert_eq!(end, u64::MAX);
         assert!(end > LIMIT);
 
-        let mul_overflow = element_view_end(u64::MAX / 2, 0, 4);
+        let mul_overflow = view_end(u64::MAX / 2, 0, 4);
         assert_eq!(mul_overflow, u64::MAX);
         assert!(mul_overflow > LIMIT);
     }
@@ -401,5 +406,17 @@ mod tests {
             D3D12_BUFFER_SRV_FLAG_RAW,
         );
         assert!(byte_offset_desc(&range_overflow, 4).is_none());
+    }
+}
+
+#[cfg(test)]
+mod view_end_tests {
+    /// The end of a view by element, saturated where the title's numbers
+    /// would wrap.
+    #[test]
+    fn a_view_end_saturates() {
+        assert_eq!(super::view_end(0, 10, 16), 160);
+        assert_eq!(super::view_end(u64::MAX, 1, 4), u64::MAX);
+        assert_eq!(super::view_end(1 << 62, 1, 8), u64::MAX);
     }
 }

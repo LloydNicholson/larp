@@ -228,6 +228,39 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     return false;
 }
 
+// A piece of `info`'s size and alignment of a heap of the pool of targets (`target`), of the textures
+// on 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4.
+// `pool` is the pool it is of, -1 for a heap of its own (a piece larger than a heap).
+static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, int target, BOOL grow,
+                        D3D12MA::Allocation** out, UINT32* how, int* pool) {
+    *out = nullptr;
+    *how = 0;
+    *pool = -1;
+    D3D12MA::Allocation* allocation = nullptr;
+    HRESULT hr;
+    if (info->SizeInBytes > heaps->block) {
+        D3D12MA::ALLOCATION_DESC own = {};
+        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+        own.ExtraHeapFlags = holds(target);
+        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+        hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
+        *how = 2;
+    } else {
+        *pool = on_small ? 2 : target;
+        D3D12MA::ALLOCATION_DESC in = {};
+        in.CustomPool = heaps->pools[*pool];
+        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+        if (FAILED(hr) && !grow) {
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+            *how = 1;
+        }
+    }
+    if (SUCCEEDED(hr)) *out = allocation;
+    return hr;
+}
+
 // A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
 // back where it cannot be made.
 static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
@@ -253,30 +286,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
                      ID3D12Resource** texture, UINT32* how) {
     *texture = nullptr;
-    *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr;
     int pool = -1;
-    if (info->SizeInBytes > heaps->block) {
-        D3D12MA::ALLOCATION_DESC own = {};
-        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
-        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
-        *how = 2;
-    } else {
-        pool = on_small ? 2 : target;
-        D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[pool];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
-        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
-        }
-    }
+    HRESULT hr = allocate(heaps, info, on_small, target, grow, &allocation, how, &pool);
     if (FAILED(hr)) return hr;
     Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) return E_OUTOFMEMORY;
@@ -462,4 +475,49 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// A piece of `size` bytes on `alignment` for a texture the caller places itself (the title's texture
+// objects, `larp_gpu::texheap::title_piece`): of the pool of targets (`target`), of the textures on
+// 4 KiB (`on_4k_pool`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4. The
+// piece is a `Piece`, counted in its heap as every other; the heap is the piece's (no reference of
+// the caller's). The caller gives the piece to the texture (`larp_d3d12ma_attach`) or lets it go
+// (`larp_d3d12ma_let_go`).
+static HRESULT title_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_4k_pool, BOOL grow,
+                           Piece** piece, ID3D12Heap** heap, UINT64* offset, UINT32* how) {
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    info.SizeInBytes = size;
+    info.Alignment = alignment;
+    D3D12MA::Allocation* allocation = nullptr;
+    int pool = -1;
+    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, &allocation, how, &pool);
+    if (FAILED(hr)) return hr;
+    Piece* made = piece_for(heaps, allocation, pool);
+    if (!made) return E_OUTOFMEMORY;
+    *piece = made;
+    *heap = made->heap;
+    *offset = allocation->GetOffset();
+    return S_OK;
+}
+
+extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_4k_pool,
+                                      BOOL grow, Piece** piece, ID3D12Heap** heap, UINT64* offset, UINT32* how) {
+    *piece = nullptr;
+    *heap = nullptr;
+    *offset = 0;
+    *how = 0;
+    return guarded([&] { return title_piece(heaps, size, alignment, target, on_4k_pool, grow, piece, heap, offset, how); });
+}
+
+// `piece` becomes `texture`'s private data, given back when the host destroys the texture; the
+// caller's reference on the piece goes either way.
+extern "C" HRESULT larp_d3d12ma_attach(Piece* piece, ID3D12Resource* texture) {
+    const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    return hr;
+}
+
+// A piece no texture took.
+extern "C" void larp_d3d12ma_let_go(Piece* piece) {
+    piece->Release();
 }
